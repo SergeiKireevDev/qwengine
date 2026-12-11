@@ -103,6 +103,9 @@ struct EngineOptions {
     // Validation mode: BF16 copies of every FP8-row dense matrix.
     bool dense_bf16          = false;
     std::uint32_t snapshots  = 6;
+    // Parked conversations: host copies of the state of sequences other than the active one,
+    // so interleaved conversations keep their prefix reuse (0 = single sequence only).
+    std::uint32_t conversations = 8;
     // Default seed for requests that do not set SamplingOverrides::seed. Unset = random per
     // request (drawn once at submit and reported in ResolvedSamplingParameters).
     std::optional<std::uint64_t> seed;

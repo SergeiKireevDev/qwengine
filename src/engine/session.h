@@ -67,6 +67,16 @@ public:
     void drop_above(std::int32_t position);
     void clear() { drop_above(0); }
 
+    // Position restore_best would restore for this prompt (0 = none); no side effects.
+    [[nodiscard]] std::int32_t best_position(std::size_t lcp, std::size_t prompt_len) const;
+    // Removes and returns the snapshots with position > `position` (parking a conversation).
+    [[nodiscard]] std::vector<Entry> extract_above(std::int32_t position);
+    // Replaces the (cleared) store with `entries` of the sequence the runtime now holds: keeps
+    // the `slots` most recently used, recycles the rest.
+    void adopt(std::vector<Entry>&& entries);
+    // Returns the pinned buffers of `entries` to the free list.
+    void recycle(std::vector<Entry>&& entries);
+
     [[nodiscard]] std::uint32_t slots() const noexcept { return slots_; }
     [[nodiscard]] std::uint32_t occupied() const noexcept {
         return static_cast<std::uint32_t>(entries_.size());

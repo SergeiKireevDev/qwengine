@@ -530,6 +530,35 @@ void ModelRuntime::restore_from(const void* host, int32_t position,
     last_rows_ = 0;
 }
 
+std::size_t ModelRuntime::position_bytes(int32_t tokens) const {
+    std::size_t total = 0;
+    for (const auto& r : state_->position_prefix_regions(tokens)) total += (r.bytes + 255) / 256 * 256;
+    return total;
+}
+
+void ModelRuntime::save_positions(void* host, int32_t tokens) const {
+    auto* dst = static_cast<unsigned char*>(host);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    for (const auto& r : state_->position_prefix_regions(tokens)) {
+        CUDA_CHECK(cudaMemcpyAsync(dst, r.data, r.bytes, cudaMemcpyDeviceToHost, stream_));
+        dst += (r.bytes + 255) / 256 * 256;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void ModelRuntime::load_positions(const void* host, int32_t saved_tokens, int32_t tokens) {
+    if (tokens < 0 || tokens > saved_tokens) throw std::out_of_range("load_positions tokens");
+    const auto saved = state_->position_prefix_regions(saved_tokens);
+    const auto want  = state_->position_prefix_regions(tokens);
+    const auto* src  = static_cast<const unsigned char*>(host);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    for (std::size_t i = 0; i < want.size(); ++i) {
+        CUDA_CHECK(cudaMemcpyAsync(want[i].data, src, want[i].bytes, cudaMemcpyHostToDevice, stream_));
+        src += (saved[i].bytes + 255) / 256 * 256;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
 std::string ModelRuntime::summary() const {
     constexpr double kGiB = double(1ull << 30);
     std::ostringstream o;

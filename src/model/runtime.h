@@ -144,6 +144,13 @@ public:
     void snapshot_to(void* host) const;
     void restore_from(const void* host, int32_t position, const io::NgramHistory& history);
 
+    // Parked conversations: host copy of the position-addressed state (KV planes, indexer block
+    // keys) of tokens < `tokens`. load_positions copies back the first `tokens` tokens of an
+    // image saved with `saved_tokens` (tokens <= saved_tokens).
+    [[nodiscard]] std::size_t position_bytes(int32_t tokens) const;
+    void save_positions(void* host, int32_t tokens) const;
+    void load_positions(const void* host, int32_t saved_tokens, int32_t tokens);
+
     [[nodiscard]] std::string summary() const;
 
 private:

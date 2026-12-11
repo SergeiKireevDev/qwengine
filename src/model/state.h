@@ -101,6 +101,9 @@ class ModelState {
     std::size_t bytes;
   };
   [[nodiscard]] std::vector<Region> snapshot_regions() const;
+  // Device ranges holding the position-addressed state (KV planes, indexer block keys) of
+  // tokens < `tokens` (whole 64-token pages), in position_regions order.
+  [[nodiscard]] std::vector<Region> position_prefix_regions(int32_t tokens) const;
 
  private:
   StateOptions options_;
