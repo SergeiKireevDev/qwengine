@@ -2,6 +2,7 @@
 // Structure follows cinference:src/models/qwen3_5/frontend/frontend.h (Apache-2.0, see NOTICE).
 #pragma once
 
+#include "image/image.h"
 #include "text/output_session.h"
 
 #include <qwengine/types.h>
@@ -28,12 +29,24 @@ struct FrontendOptions {
     // Empty selects <tokenizer_dir>/chat_template.jinja.
     std::filesystem::path chat_template_path;
     std::uint32_t max_context = 131072;
+    // Image parts are accepted only when the engine has the vision tower.
+    bool vision                    = false;
+    std::uint32_t image_max_tokens = 4096;
+};
+
+// One image of a prepared prompt: token_ids[begin, begin + count) are <|image_pad|> placeholders
+// whose embeddings the vision tower provides.
+struct PromptImage {
+    std::int32_t begin = 0;
+    std::int32_t count = 0;
+    std::shared_ptr<const image::PreparedImage> image;
 };
 
 // Fully prepared prompt text (engine-independent).
 struct PreparedText {
     std::string rendered; // empty for prepare_tokens()
     std::vector<TokenId> token_ids;
+    std::vector<PromptImage> images; // in prompt order
     bool starts_in_reasoning = false;
     // Present iff the request declared tools; drives the streaming tool-call decoder.
     std::shared_ptr<const ToolCallOutputContract> tool_call_output;

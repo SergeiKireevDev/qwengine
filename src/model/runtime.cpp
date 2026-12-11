@@ -129,6 +129,10 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                          has_dflash ? " + 512-token per-sequence supplement" : "");
         }
 
+        if (options_.vision && VisionEncoder::available(sf)) {
+            vision_ = std::make_unique<VisionEncoder>(sf);
+        }
+
         StateOptions sopt;
         sopt.max_context     = options_.max_context;
         sopt.kv_format       = options_.kv;
@@ -462,6 +466,34 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     if (hooks && hooks->after_chunk) hooks->after_chunk(position_);
 }
 
+std::vector<std::uint16_t> ModelRuntime::encode_image(const image::PreparedImage& image) {
+    if (!vision_) throw std::logic_error("the vision tower is not loaded");
+    return vision_->encode(image, stream_);
+}
+
+void ModelRuntime::set_image_embeds(std::span<const ImageEmbeds> images) {
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    forward_->set_embed_overrides({});
+    image_embeds_ = DeviceBuffer{};
+    if (images.empty()) return;
+    std::size_t rows = 0;
+    for (const ImageEmbeds& image : images) rows += std::size_t(image.count);
+    const std::size_t row_bytes = std::size_t(dims::kHidden) * 2;
+    image_embeds_               = DeviceBuffer(rows * row_bytes);
+    std::vector<Forward::EmbedOverride> overrides;
+    std::size_t row = 0;
+    for (const ImageEmbeds& image : images) {
+        auto* dst = static_cast<unsigned char*>(image_embeds_.p) + row * row_bytes;
+        CUDA_CHECK(cudaMemcpyAsync(dst, image.rows, std::size_t(image.count) * row_bytes,
+                                   cudaMemcpyHostToDevice, stream_));
+        overrides.push_back(
+            {image.begin, image.count, reinterpret_cast<const __nv_bfloat16*>(dst)});
+        row += std::size_t(image.count);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    forward_->set_embed_overrides(std::move(overrides));
+}
+
 std::size_t ModelRuntime::snapshot_bytes() const {
     std::size_t total = 0;
     for (const auto& r : state_->snapshot_regions()) total += (r.bytes + 255) / 256 * 256;
@@ -503,7 +535,7 @@ std::string ModelRuntime::summary() const {
     std::ostringstream o;
     o << std::fixed << std::setprecision(2)
       << "dense " << double(weights_.dense_vram_bytes()) / kGiB << " GiB, "
-      << "NVFP4 experts " << double(weights_.experts_vram_bytes()) / kGiB << " GiB, "
+      << (weights_.q8_experts() ? "Q8_0 experts " : weights_.fp8_experts() ? "FP8 experts " : "NVFP4 experts ") << double(weights_.experts_vram_bytes()) / kGiB << " GiB, "
       << "state " << double(state_->bytes()) / kGiB << " GiB, "
       << "workspace " << double(workspace_->bytes()) / kGiB << " GiB, "
       << "PLE " << (ple_in_vram() ? "vram " : (ple_store_->is_int4() ? "int4 " : "mmap "))

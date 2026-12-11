@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -95,6 +96,9 @@ struct EngineOptions {
     KvCacheStorage kv_cache            = KvCacheStorage::K8V8;
     SpeculativeOptions speculative;
     bool use_cuda_graph      = true;
+    // Image input: enabled when the checkpoint carries the vision tower (model.visual.*).
+    bool vision                    = true;
+    std::uint32_t image_max_tokens = 4096; // per image; larger images are resized down
     int read_threads         = 8;  // parallel safetensors loader threads
     // Validation mode: BF16 copies of every FP8-row dense matrix.
     bool dense_bf16          = false;
@@ -265,9 +269,18 @@ enum class ChatRole : std::uint8_t {
     Tool,
 };
 
+// One ordered piece of a multimodal message: text, or (when `image` is set) a still image given
+// as its encoded file bytes (PNG, JPEG, GIF or BMP).
+struct MessagePart {
+    std::string text;
+    std::shared_ptr<const std::vector<std::uint8_t>> image;
+};
+
 struct ChatMessage {
     ChatRole role = ChatRole::User;
     std::string content;
+    // When non-empty, replaces `content`: ordered text and image parts.
+    std::vector<MessagePart> parts;
     std::string reasoning_content;
     std::vector<ToolCall> tool_calls;
     std::string tool_call_id;

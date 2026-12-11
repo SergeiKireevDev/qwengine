@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -46,6 +47,8 @@ struct RequestLimits {
 struct ContentPart {
     std::string text;
     std::string type_raw; // original wire "type" string for diagnostics
+    // Set for image parts: the encoded image file bytes (decoded from a base64 data: URI).
+    std::shared_ptr<const std::vector<std::uint8_t>> image;
 };
 
 struct ToolDefinition {

@@ -13,6 +13,7 @@
 #include "model/dflash_weights.h"
 #include "model/forward.h"
 #include "model/loop_weights.h"
+#include "model/vision.h"
 #include "model/state.h"
 #include "model/weights.h"
 #include "model/workspace.h"
@@ -47,6 +48,15 @@ struct RuntimeOptions {
     std::optional<bool> loop_cd_ref_first;
     int32_t logit_rows               = 16;
     int read_threads                 = 8;
+    bool vision                      = true;  // load the vision tower when the checkpoint has one
+};
+
+// Input embeddings of one image of the prompt: host BF16 bits [count][2048] for absolute
+// positions [begin, begin + count).
+struct ImageEmbeds {
+    int32_t begin = 0;
+    int32_t count = 0;
+    const std::uint16_t* rows = nullptr;
 };
 
 struct PrefillHooks {
@@ -112,6 +122,12 @@ public:
                  std::optional<int32_t> next_token = std::nullopt);
     [[nodiscard]] int32_t last_rows() const noexcept { return last_rows_; }
 
+    // Vision: image -> BF16 bits [tokens][2048]; and the image embeddings the following prefill()
+    // calls substitute for the token-table rows (cleared with an empty span).
+    [[nodiscard]] bool has_vision() const noexcept { return vision_ != nullptr; }
+    [[nodiscard]] std::vector<std::uint16_t> encode_image(const image::PreparedImage& image);
+    void set_image_embeds(std::span<const ImageEmbeds> images);
+
     // Next nonzero step sequence number (used by draft RNG).
     uint32_t next_seq();
 
@@ -151,6 +167,8 @@ private:
     MappedHostBuffer ple_buf_;
     std::unique_ptr<PinnedHostBuffer> input_staging_;
     std::unique_ptr<Forward> forward_;
+    std::unique_ptr<VisionEncoder> vision_;
+    DeviceBuffer image_embeds_;
     io::NgramHistory history_{};
     int32_t position_  = 0;
     int32_t last_rows_ = 0;

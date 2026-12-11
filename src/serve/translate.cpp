@@ -5,6 +5,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -100,8 +101,10 @@ std::vector<const ToolDefinition*> effective_tools(const GenerationRequest& requ
 std::string render_tool_definition(const ToolDefinition& tool) {
     using Json  = RequestJson;
     Json schema = Json::parse(tool.input_schema_json);
-    Json function{{"name", tool.name}, {"parameters", std::move(schema)}, {"strict", false}};
+    // Key order as clients send it (name, description, parameters): the model reads this JSON.
+    Json function{{"name", tool.name}};
     if (!tool.description.empty()) { function["description"] = tool.description; }
+    function["parameters"] = std::move(schema);
     return Json{{"type", "function"}, {"function", std::move(function)}}.dump();
 }
 
@@ -182,7 +185,24 @@ qwengine::PromptInput to_prompt_input(const GenerationRequest& request,
         }
 
         // Text parts concatenate in order (OpenAI content arrays carry no separators).
-        for (const ContentPart& part : turn.content) message.content += part.text;
+        const bool has_image =
+            std::any_of(turn.content.begin(), turn.content.end(),
+                        [](const ContentPart& part) { return part.image != nullptr; });
+        if (has_image) {
+            for (const ContentPart& part : turn.content) {
+                if (part.image) {
+                    message.parts.push_back(qwengine::MessagePart{{}, part.image});
+                } else if (!part.text.empty()) {
+                    if (!message.parts.empty() && !message.parts.back().image) {
+                        message.parts.back().text += part.text;
+                    } else {
+                        message.parts.push_back(qwengine::MessagePart{part.text, nullptr});
+                    }
+                }
+            }
+        } else {
+            for (const ContentPart& part : turn.content) message.content += part.text;
+        }
         input.messages.push_back(std::move(message));
     }
 

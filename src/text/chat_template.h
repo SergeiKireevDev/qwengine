@@ -1,5 +1,5 @@
 // Modified for qwengine from cinference:src/models/qwen3_5/frontend/chat_template.h @ 383e5db. See NOTICE.
-// qwengine changes: text-only messages (public qwengine::ChatMessage), no media parts, cache markers,
+// qwengine changes: text and still-image messages (public qwengine::ChatMessage), no other media, cache markers,
 // rewrite checkpoints, message boundaries or final-assistant continuation.
 #pragma once
 

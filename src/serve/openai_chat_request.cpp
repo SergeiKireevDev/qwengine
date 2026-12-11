@@ -1,12 +1,15 @@
 // Modified for qwengine from cinference:src/serve/openai_chat_request.cpp @ 383e5db. See NOTICE.
-// qwengine changes: text-only content (media parts rejected), prompt-cache hints ignored.
+// qwengine changes: text and still-image content (base64 data: URIs; other media rejected), prompt-cache hints ignored.
 #include "serve/openai_chat.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
+#include "image/image.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <memory>
+#include <vector>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -287,9 +290,41 @@ void parse_content_parts(const Json& content, ChatTurn& turn, std::size_t index)
                 bad_request("refusal content part must contain a string refusal", "messages");
             }
             parsed.text = part.at("refusal").get<std::string>();
-        } else if (type == "image_url" || type == "video_url" || type == "input_audio") {
+        } else if (type == "image_url" || type == "image" || type == "input_image") {
+            if (turn.role != ChatRole::User && turn.role != ChatRole::Tool) {
+                bad_request("image content is only valid on user and tool messages", "messages");
+            }
+            // {"image_url": {"url": "data:..."}} (OpenAI), or a bare string under image_url /
+            // image / url.
+            const std::string* uri = nullptr;
+            const auto string_at   = [](const Json& object, const char* key) -> const std::string* {
+                const auto it = object.find(key);
+                return it != object.end() && it->is_string()
+                           ? &it->get_ref<const std::string&>()
+                           : nullptr;
+            };
+            if (const auto url = part.find("image_url"); url != part.end() && url->is_object()) {
+                uri = string_at(*url, "url");
+            } else {
+                uri = string_at(part, "image_url");
+            }
+            if (uri == nullptr) uri = string_at(part, "image");
+            if (uri == nullptr) uri = string_at(part, "url");
+            if (uri == nullptr) {
+                bad_request("message " + std::to_string(index) +
+                                ": an image part needs a base64 data: URI in image_url.url",
+                            "messages");
+            }
+            try {
+                parsed.image = std::make_shared<const std::vector<std::uint8_t>>(
+                    qwengine::image::decode_data_uri(*uri));
+            } catch (const qwengine::image::Error& error) {
+                bad_request("message " + std::to_string(index) + ": " + error.what(), "messages",
+                            "invalid_image");
+            }
+        } else if (type == "video_url" || type == "input_audio") {
             bad_request("content type '" + type +
-                            "' is not supported: qwengine serves Qwen4-35B-A3B text-only",
+                            "' is not supported: qwengine accepts text and still images",
                         "messages", "modality_not_supported");
         } else {
             bad_request("content type '" + type + "' is not supported", "messages",

@@ -38,6 +38,8 @@ Vendored dependencies retain their original copyright and license notices:
 - spdlog: third_party/spdlog/LICENSE
   Copyright (c) 2016 - present, Gabi Melman and spdlog contributors; MIT License.
   Its bundled fmt code also retains its own copyright and MIT license notices.
+- stb_image: third_party/stb/LICENSE
+  Sean Barrett and contributors; MIT License / public domain.
 - utf8proc: third_party/utf8proc/LICENSE.md
   Includes the original Public Software Group and subsequent contributor
   notices, along with the Unicode data notices reproduced in that file.

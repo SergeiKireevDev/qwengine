@@ -31,6 +31,8 @@
 #include <filesystem>
 #include <future>
 #include <limits>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <cstdlib>
@@ -263,6 +265,23 @@ private:
     std::unique_ptr<engine::SessionStore> sessions_;
     text::PromptLookup lookup_;
     std::vector<std::int32_t> seq_;
+    // Images of `seq_` (their pad tokens are identical for every image: identity is the hash).
+    struct SeqImage {
+        std::int32_t begin = 0;
+        std::int32_t count = 0;
+        std::uint64_t hash = 0;
+        bool operator==(const SeqImage&) const = default;
+    };
+    std::vector<SeqImage> seq_images_;
+    // Most recently used image embeddings (host BF16 [tokens][2048]) by image hash.
+    struct CachedImage {
+        std::uint64_t hash = 0;
+        std::int32_t count = 0;
+        std::shared_ptr<const std::vector<std::uint16_t>> rows;
+    };
+    std::list<CachedImage> image_cache_;
+    std::size_t image_cache_bytes_ = 0;
+    std::shared_ptr<const std::vector<std::uint16_t>> image_rows(const text::PromptImage& image);
     RuntimeStats local_;
 };
 
@@ -281,7 +300,11 @@ Engine::Impl::Impl(EngineOptions engine_options)
           try {
               return text::Frontend::load(
                   resolve_tokenizer_dir(options.model_dir),
-                  text::FrontendOptions{options.chat_template_path, options.max_context});
+                  text::FrontendOptions{
+                      options.chat_template_path, options.max_context,
+                      options.vision &&
+                          model::VisionEncoder::available(SafetensorsModel(options.model_dir)),
+                      options.image_max_tokens});
           } catch (const std::exception& error) {
               throw StartupError(std::string("cannot load the model tokenizer: ") + error.what());
           }
@@ -369,6 +392,7 @@ void Engine::Impl::start_runtime() {
     ro.dense_bf16   = options.dense_bf16;
     ro.mtp          = mtp;
     ro.read_threads = options.read_threads;
+    ro.vision       = options.vision;
 
     rt_     = std::make_unique<model::ModelRuntime>(ro);
     runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp,
@@ -484,6 +508,33 @@ void Engine::Impl::publish_stats() {
     memory.host_pinned_bytes    = rt_->host_pinned_bytes() + sessions_->pinned_bytes();
 }
 
+std::shared_ptr<const std::vector<std::uint16_t>>
+Engine::Impl::image_rows(const text::PromptImage& image) {
+    constexpr std::size_t kCacheBytes = std::size_t(512) << 20;
+    const std::uint64_t hash          = image.image->hash;
+    for (auto it = image_cache_.begin(); it != image_cache_.end(); ++it) {
+        if (it->hash == hash && it->count == image.count) {
+            image_cache_.splice(image_cache_.begin(), image_cache_, it);
+            return image_cache_.front().rows;
+        }
+    }
+    const auto t0 = Clock::now();
+    auto rows     = std::make_shared<const std::vector<std::uint16_t>>(rt_->encode_image(*image.image));
+    if (rows->size() != std::size_t(image.count) * dims::kHidden) {
+        throw std::logic_error("vision encoder returned an unexpected number of rows");
+    }
+    spdlog::info("image {}x{} (source {}x{}): {} tokens encoded in {:.0f} ms", image.image->width,
+                 image.image->height, image.image->source_width, image.image->source_height,
+                 image.count, seconds_between(t0, Clock::now()) * 1000.0);
+    image_cache_.push_front({hash, image.count, rows});
+    image_cache_bytes_ += rows->size() * 2;
+    while (image_cache_.size() > 1 && image_cache_bytes_ > kCacheBytes) {
+        image_cache_bytes_ -= image_cache_.back().rows->size() * 2;
+        image_cache_.pop_back();
+    }
+    return rows;
+}
+
 void Engine::Impl::process(RequestState& rq) {
     const auto t_begin = Clock::now();
     GenerationResult result;
@@ -540,8 +591,27 @@ void Engine::Impl::process(RequestState& rq) {
     std::int32_t reused = 0;
     try {
         if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
-            const std::size_t lcp = engine::common_prefix(seq_, prompt);
-            reused                = sessions_->restore_best(*rt_, lcp, prompt.size());
+            std::size_t lcp = engine::common_prefix(seq_, prompt);
+            // Image tokens are the same id for every image: a prefix is common only up to the
+            // first image that differs.
+            const auto same = [](const SeqImage& a, const text::PromptImage& b) {
+                return a.begin == b.begin && a.count == b.count && a.hash == b.image->hash;
+            };
+            for (const text::PromptImage& image : rq.prompt.images) {
+                if (std::size_t(image.begin) >= lcp) continue;
+                if (std::none_of(seq_images_.begin(), seq_images_.end(),
+                                 [&](const SeqImage& old) { return same(old, image); })) {
+                    lcp = std::size_t(image.begin);
+                }
+            }
+            for (const SeqImage& old : seq_images_) {
+                if (std::size_t(old.begin) >= lcp) continue;
+                if (std::none_of(rq.prompt.images.begin(), rq.prompt.images.end(),
+                                 [&](const text::PromptImage& image) { return same(old, image); })) {
+                    lcp = std::size_t(old.begin);
+                }
+            }
+            reused = sessions_->restore_best(*rt_, lcp, prompt.size());
         }
         if (reused == 0) {
             rt_->reset_sequence();
@@ -555,10 +625,15 @@ void Engine::Impl::process(RequestState& rq) {
         }
     } catch (...) {
         seq_.clear();
+        seq_images_.clear();
         sessions_->clear();
         throw;
     }
     seq_.assign(prompt.begin(), prompt.end());
+    seq_images_.clear();
+    for (const text::PromptImage& image : rq.prompt.images) {
+        seq_images_.push_back({image.begin, image.count, image.image->hash});
+    }
     result.reused_prompt_tokens = static_cast<std::uint32_t>(reused);
     ++local_.requests;
     local_.reused_prompt_tokens += static_cast<std::uint64_t>(reused);
@@ -637,6 +712,26 @@ void Engine::Impl::process(RequestState& rq) {
             push_progress(position);
             if (rq.cancelled.load() && position < n) throw PrefillCancelled{position};
         };
+        // Vision: embeddings of every image with tokens at or after the reuse point. (The MTP
+        // layer of position reused - 1 was built with the token at `reused`, which is unchanged.)
+        std::vector<std::shared_ptr<const std::vector<std::uint16_t>>> image_rows_alive;
+        std::vector<model::ImageEmbeds> image_embeds;
+        for (const text::PromptImage& image : rq.prompt.images) {
+            if (image.begin + image.count <= reused) continue;
+            if (rq.cancelled.load()) break;
+            image_rows_alive.push_back(image_rows(image));
+            image_embeds.push_back({image.begin, image.count, image_rows_alive.back()->data()});
+        }
+        struct ClearImageEmbeds {
+            model::ModelRuntime& rt;
+            ~ClearImageEmbeds() {
+                try {
+                    rt.set_image_embeds({});
+                } catch (...) {
+                }
+            }
+        } clear_image_embeds{*rt_};
+        if (!image_embeds.empty()) rt_->set_image_embeds(image_embeds);
         try {
             rt_->prefill(std::span<const std::int32_t>(prompt).subspan(std::size_t(reused)),
                          &hooks);
@@ -806,6 +901,7 @@ void Engine::Impl::process(RequestState& rq) {
         sessions_->take(*rt_);  // generation end
     } catch (...) {
         seq_.clear();
+        seq_images_.clear();
         sessions_->clear();
         throw;
     }

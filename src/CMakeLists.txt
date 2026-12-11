@@ -6,7 +6,7 @@
 #   model    -> qwengine_model
 #   engine   -> qwengine_engine
 #   serve    -> qwengine_serve
-foreach(component core kernels io text model engine serve)
+foreach(component core kernels io image text model engine serve)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${component}/CMakeLists.txt)
     add_subdirectory(${component})
   endif()

@@ -25,6 +25,7 @@ using Clock = std::chrono::steady_clock;
 constexpr std::string_view kThinkClose = "</think>";
 static_assert(kThinkingControl.ends_with(kCanonicalReasoningCloseSerialization));
 constexpr std::size_t kMaxResourceBytes = 64ULL << 20;
+constexpr TokenId kImagePadToken        = 248056; // <|image_pad|>
 
 std::string read_file(const std::filesystem::path& path, std::size_t max_bytes) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -182,7 +183,8 @@ public:
                   ? dir / "generation_config.json"
                   : dir.parent_path() / "generation_config.json",
               kMaxResourceBytes)),
-          max_context(options.max_context) {
+          max_context(options.max_context), vision(options.vision),
+          image_max_tokens(options.image_max_tokens) {
         if (max_context == 0) throw std::invalid_argument("frontend max_context must be nonzero");
         validate_tokenizer_config(
             parse_resource_json(tokenizer_config_json, "tokenizer_config.json"));
@@ -243,7 +245,63 @@ public:
     StopPolicy defaults;
     ModelSamplingDefaults sampling = kQwen4SamplingDefaults;
     std::shared_ptr<const std::vector<TokenId>> thinking_control;
+    // Decodes and preprocesses every image part, in prompt order.
+    std::vector<std::shared_ptr<const image::PreparedImage>>
+    prepare_images(const PromptInput& input, const PreparationControl& control) const {
+        std::vector<std::shared_ptr<const image::PreparedImage>> images;
+        for (const ChatMessage& message : input.messages) {
+            for (const MessagePart& part : message.parts) {
+                if (!part.image) continue;
+                if (!vision) {
+                    throw std::invalid_argument(
+                        "image input is not available: the loaded checkpoint has no vision tower "
+                        "or vision is disabled");
+                }
+                check_preparation_control(control, "image preprocessing");
+                image::Limits limits;
+                limits.max_tokens = static_cast<int>(image_max_tokens);
+                images.push_back(std::make_shared<const image::PreparedImage>(
+                    image::prepare(*part.image, limits)));
+            }
+        }
+        return images;
+    }
+
+    // Replaces the template's single <|image_pad|> per image by the image's token count.
+    static void expand_images(std::vector<TokenId>& ids,
+                              std::vector<std::shared_ptr<const image::PreparedImage>> prepared,
+                              std::vector<PromptImage>& images) {
+        const auto placeholders = std::count(ids.begin(), ids.end(), kImagePadToken);
+        if (placeholders != static_cast<std::ptrdiff_t>(prepared.size())) {
+            throw std::invalid_argument(
+                "the rendered prompt has " + std::to_string(placeholders) +
+                " image placeholders for " + std::to_string(prepared.size()) + " images");
+        }
+        if (prepared.empty()) return;
+        std::size_t extra = 0;
+        for (const auto& image : prepared) extra += static_cast<std::size_t>(image->tokens()) - 1;
+        std::vector<TokenId> out;
+        out.reserve(ids.size() + extra);
+        std::size_t next = 0;
+        for (const TokenId id : ids) {
+            if (id != kImagePadToken) {
+                out.push_back(id);
+                continue;
+            }
+            auto& image = prepared[next++];
+            PromptImage span;
+            span.begin = static_cast<std::int32_t>(out.size());
+            span.count = image->tokens();
+            out.insert(out.end(), static_cast<std::size_t>(span.count), kImagePadToken);
+            span.image = std::move(image);
+            images.push_back(std::move(span));
+        }
+        ids = std::move(out);
+    }
+
     std::uint32_t max_context = 0;
+    bool vision               = false;
+    std::uint32_t image_max_tokens = 4096;
 };
 
 Frontend Frontend::load(const std::filesystem::path& tokenizer_dir, FrontendOptions options) {
@@ -263,10 +321,12 @@ PreparedText Frontend::prepare(PromptInput input, const PreparationControl& cont
     PreparedText result;
     result.tool_call_output = build_tool_call_output_contract(input.options.tool_jsons,
                                                               !input.options.tool_jsons.empty());
+    auto prepared_images       = impl_->prepare_images(input, control);
     RenderedChat rendered      = impl_->render(input, control);
     const auto rendered_at     = Clock::now();
     result.starts_in_reasoning = rendered.starts_in_reasoning;
     result.token_ids = impl_->encode(rendered, static_cast<std::size_t>(impl_->max_context) + 1U);
+    Impl::expand_images(result.token_ids, std::move(prepared_images), result.images);
     check_preparation_control(control, "tokenization");
     if (result.token_ids.size() > impl_->max_context) {
         throw_context_length_exceeded(result.token_ids.size(), impl_->max_context);
@@ -281,8 +341,12 @@ PreparedText Frontend::prepare(PromptInput input, const PreparationControl& cont
 
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
     check_preparation_control(control, "prompt preparation");
+    auto prepared_images        = impl_->prepare_images(input, control);
     const RenderedChat rendered = impl_->render(input, control);
-    const auto count            = impl_->encode(rendered, SIZE_MAX).size();
+    std::vector<TokenId> ids    = impl_->encode(rendered, SIZE_MAX);
+    std::vector<PromptImage> images;
+    Impl::expand_images(ids, std::move(prepared_images), images);
+    const auto count = ids.size();
     check_preparation_control(control, "tokenization");
     return static_cast<std::uint32_t>(
         std::min<std::size_t>(count, std::numeric_limits<std::uint32_t>::max()));

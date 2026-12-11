@@ -7,6 +7,22 @@ target_link_libraries(test_nvfp4_moe PRIVATE
   CUDA::cudart)
 add_test(NAME nvfp4_moe COMMAND test_nvfp4_moe)
 
+add_executable(test_fp8_moe test_fp8_moe.cu)
+qwengine_internal_includes(test_fp8_moe)
+target_link_libraries(test_fp8_moe PRIVATE
+  qwengine_kernels_moe
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME fp8_moe COMMAND test_fp8_moe)
+
+add_executable(test_q8_moe test_q8_moe.cu)
+qwengine_internal_includes(test_q8_moe)
+target_link_libraries(test_q8_moe PRIVATE
+  qwengine_kernels_moe
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME q8_moe COMMAND test_q8_moe)
+
 add_executable(test_ple_and_kernels test_ple_and_kernels.cu)
 qwengine_internal_includes(test_ple_and_kernels)
 target_link_libraries(test_ple_and_kernels PRIVATE
