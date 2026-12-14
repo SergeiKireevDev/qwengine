@@ -107,6 +107,22 @@ void Forward::dense(const __nv_bfloat16* x, int32_t T, const Bf16Weight& w,
 void Forward::embed(const StepIo& io, cudaStream_t s) {
     Workspace& ws = *ctx_.ws;
     k::embed_gather(ctx_.weights->embedding().device, io.tokens, io.T, ws.X, nullptr, s);
+    if (io.pass == Pass::Prefill) {
+        apply_embed_overrides(io.last_position - io.T + 1, io.T, ws.X, nullptr, s);
+    }
+}
+
+void Forward::apply_embed_overrides(int32_t base, int32_t T, float* X, __nv_bfloat16* emb,
+                                    cudaStream_t s) {
+    for (const EmbedOverride& o : embed_overrides_) {
+        const int32_t first = std::max(o.begin, base);
+        const int32_t last  = std::min(o.begin + o.count, base + T);
+        if (first >= last) continue;
+        const std::size_t row = std::size_t(first - base);
+        k::embed_scatter(o.rows + std::size_t(first - o.begin) * dims::kHidden, last - first,
+                         X ? X + row * dims::kStreamHidden : nullptr,
+                         emb ? emb + row * dims::kHidden : nullptr, s);
+    }
 }
 
 void Forward::gr_front(const float* X, int32_t T, const float* hc_norm,
@@ -598,6 +614,8 @@ void Forward::mtp_layer_prefill(const float* x_src, const StepIo& io, cudaStream
     k::rmsnorm_bf16(x_src, T, dims::kStreamHidden, m.pre_fc_norm_hidden.data, ws.hid_n, s);
     dense(ws.hid_n, T * dims::kStreams, m.fc_hidden, k::linear_store_bf16(ws.h), s);
     k::embed_gather(ctx_.weights->embedding().device, io.tokens, T, nullptr, ws.emb, s);
+    // Column c carries the embedding of the token at position (first position + c + 1).
+    apply_embed_overrides(io.last_position - T + 2, T, nullptr, ws.emb, s);
     k::rmsnorm_bf16(ws.emb, T, dims::kHidden, m.pre_fc_norm_embedding.data, ws.emb_n, s);
     dense(ws.emb_n, T, m.fc_embedding, k::linear_store_bf16(ws.e), s);
     k::mtp_merge_streams(ws.h, ws.e, T, ws.X_mtp, s);

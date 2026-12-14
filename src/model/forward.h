@@ -18,6 +18,8 @@
 
 #include <cstdint>
 #include <functional>
+#include <utility>
+#include <vector>
 
 namespace qwengine::model {
 
@@ -96,6 +98,16 @@ public:
     }
 
     void embed(const StepIo& io, cudaStream_t s);
+    // Prefill-only: rows of absolute positions [begin, begin + count) take their input embedding
+    // from `rows` (device BF16 [count][2048]) instead of the token table (image tokens).
+    struct EmbedOverride {
+        int32_t begin = 0;
+        int32_t count = 0;
+        const __nv_bfloat16* rows = nullptr;
+    };
+    void set_embed_overrides(std::vector<EmbedOverride> overrides) {
+        embed_overrides_ = std::move(overrides);
+    }
     void layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0,
                bool capture_dflash = true);
     // Runs all 40 decoder layers, looping [core_start, core_end) with cross-pass bridges when
@@ -150,7 +162,12 @@ private:
     cudaStream_t fork_aux_stream(cudaStream_t s);
     void join_aux(cudaStream_t s);
 
+    // Rows [0, T) hold absolute positions [base, base + T).
+    void apply_embed_overrides(int32_t base, int32_t T, float* X, __nv_bfloat16* emb,
+                               cudaStream_t s);
+
     ForwardContext ctx_;
+    std::vector<EmbedOverride> embed_overrides_;
     cudaEvent_t bg_fork_  = nullptr;
     cudaEvent_t bg_join_  = nullptr;
     bool bg_pending_      = false;

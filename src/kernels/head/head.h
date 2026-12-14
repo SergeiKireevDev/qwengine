@@ -26,6 +26,12 @@ namespace qwengine::kernels {
 void embed_gather(const __nv_bfloat16* table, const std::int32_t* tokens, std::int32_t T,
                   float* X, __nv_bfloat16* emb, cudaStream_t stream);
 
+// Overwrites `rows` consecutive embedding rows with externally computed ones (image tokens):
+// X[r][s][d] = float(src[r][d]) for all 4 streams when X is non-null, emb[r][d] = src[r][d] when
+// emb is non-null. src is device BF16 [rows][2048]; X / emb point at the first destination row.
+void embed_scatter(const __nv_bfloat16* src, std::int32_t rows, float* X, __nv_bfloat16* emb,
+                   cudaStream_t stream);
+
 // ---------------------------------------------------------------- argmax
 
 // out[t] = min argmax_{v < token_domain} logits[t][v] over FP32 [T][248320] logits (ties go to

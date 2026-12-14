@@ -48,7 +48,30 @@ __launch_bounds__(kEmbedChunks) __global__
     }
 }
 
+__launch_bounds__(256) __global__
+    void embed_scatter_kernel(const __nv_bfloat16* src, float* X, __nv_bfloat16* emb) {
+    const std::int64_t r = static_cast<std::int64_t>(blockIdx.x);
+    for (int d = static_cast<int>(threadIdx.x); d < dims::kHidden; d += static_cast<int>(blockDim.x)) {
+        const __nv_bfloat16 v = src[r * dims::kHidden + d];
+        if (emb != nullptr) { emb[r * dims::kHidden + d] = v; }
+        if (X != nullptr) {
+            const float f = __bfloat162float(v);
+#pragma unroll
+            for (int s = 0; s < dims::kStreams; ++s) {
+                X[(r * dims::kStreams + s) * dims::kHidden + d] = f;
+            }
+        }
+    }
+}
+
 } // namespace
+
+void embed_scatter(const __nv_bfloat16* src, std::int32_t rows, float* X, __nv_bfloat16* emb,
+                   cudaStream_t stream) {
+    if (rows <= 0) { return; }
+    embed_scatter_kernel<<<static_cast<unsigned int>(rows), 256, 0, stream>>>(src, X, emb);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void embed_gather(const __nv_bfloat16* table, const std::int32_t* tokens, std::int32_t T,
                   float* X, __nv_bfloat16* emb, cudaStream_t stream) {
