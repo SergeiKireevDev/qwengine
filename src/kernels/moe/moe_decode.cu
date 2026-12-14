@@ -39,6 +39,11 @@ static_assert(H == 2048 && I == 512 && E == 256 && TOPK == 8 && MAXM == 8);
 
 constexpr l2::Evict WEIGHT_L2 = l2::Evict::first;
 
+// Routed-expert weight formats (kernel template parameter FMT).
+constexpr int kNvfp4 = 0;  // packed E2M1 nibbles + E4M3 scale per 16 + FP32 factor per expert
+constexpr int kFp8   = 1;  // E4M3 codes + FP32 multiplier per row
+constexpr int kQ8    = 2;  // GGUF Q8_0: int8 codes + F16 scale per block of 32 along the row
+
 __device__ __forceinline__ uint4 ld_stream(const void* p, std::uint64_t pol) {
     uint4 v;
     if constexpr (l2::hinted<WEIGHT_L2>) {
@@ -121,6 +126,85 @@ __device__ __forceinline__ void decode_nvfp4(const ChunkNvfp4& ch, std::uint32_t
 }
 #endif
 
+// Row-scaled FP8 experts: 32 E4M3 codes per chunk, one byte per element, no block scales (the FP32
+// row multiplier is applied in the epilogue). E4M3 (4 sig bits) widens exactly to BF16.
+struct ChunkFp8 {
+    uint4 lo, hi;
+};
+
+__device__ __forceinline__ ChunkFp8 load_chunk_fp8(const std::uint8_t* codes, int c,
+                                                   std::uint64_t pol) {
+    ChunkFp8 ch;
+    ch.lo = ld_stream(codes + 32 * c, pol);
+    ch.hi = ld_stream(codes + 32 * c + 16, pol);
+    return ch;
+}
+
+__device__ __forceinline__ std::uint32_t bf16x2_from_e4m3x2(std::uint32_t v) {
+    const std::uint32_t h = f16x2_from_e4m3x2(static_cast<std::uint16_t>(v));
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
+    const __nv_bfloat162 b = __float22bfloat162_rn(f);
+    return *reinterpret_cast<const std::uint32_t*>(&b);
+}
+
+__device__ __forceinline__ void decode_w(const ChunkFp8& ch, std::uint32_t (&o)[16]) {
+    const std::uint32_t words[8] = {ch.lo.x, ch.lo.y, ch.lo.z, ch.lo.w,
+                                    ch.hi.x, ch.hi.y, ch.hi.z, ch.hi.w};
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        o[2 * w]     = bf16x2_from_e4m3x2(words[w] & 0xffffu);
+        o[2 * w + 1] = bf16x2_from_e4m3x2(words[w] >> 16);
+    }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+__device__ __forceinline__ void decode_w(const ChunkNvfp4& ch, std::uint32_t (&o)[16]) {
+    decode_nvfp4(ch, o);
+}
+#else
+// Pre-Blackwell NVFP4 fragments take mma_frag_nvfp4_sw instead (host pass: declaration only).
+__device__ void decode_w(const ChunkNvfp4& ch, std::uint32_t (&o)[16]);
+#endif
+
+// ---- Q8_0: value = int8 code * F16 block scale, one scale per 32 consecutive K-columns.
+// Every integer in [-128, 127] is exact in BF16, so each block is multiplied in exact integer form
+// and its FP32 partial sums are scaled once per block. For that, all four lanes of a row group must
+// feed one block into the same pair of MMAs: lane t takes columns [8t, 8t+8) of each of the four
+// blocks of a 128-column group instead of 32 consecutive columns.
+__device__ __forceinline__ uint2 ld_stream8(const void* p, std::uint64_t pol) {
+    uint2 v;
+    if constexpr (l2::hinted<WEIGHT_L2>) {
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+                     : "=r"(v.x), "=r"(v.y)
+                     : "l"(p), "l"(pol));
+    } else {
+        asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
+                     : "=r"(v.x), "=r"(v.y)
+                     : "l"(p));
+    }
+    return v;
+}
+
+// Two int8 codes (low 16 bits of v) -> BF16x2. The FP32 of a small integer has at most 7 mantissa
+// bits, so its upper 16 bits are the exact BF16.
+__device__ __forceinline__ std::uint32_t bf16x2_from_s8x2(std::uint32_t v) {
+    const float lo = static_cast<float>(static_cast<int>(static_cast<std::int8_t>(v)));
+    const float hi = static_cast<float>(static_cast<int>(static_cast<std::int8_t>(v >> 8)));
+    return (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xffff0000u);
+}
+
+__device__ __forceinline__ void decode_s8x8(uint2 q, std::uint32_t (&o)[4]) {
+    o[0] = bf16x2_from_s8x2(q.x);
+    o[1] = bf16x2_from_s8x2(q.x >> 16);
+    o[2] = bf16x2_from_s8x2(q.y);
+    o[3] = bf16x2_from_s8x2(q.y >> 16);
+}
+
+__device__ __forceinline__ float f16_scale(uint2 s, int j) {
+    const std::uint32_t w = j < 2 ? s.x : s.y;
+    return __half2float(__ushort_as_half(static_cast<unsigned short>(w >> (16 * (j & 1)))));
+}
+
 __device__ __forceinline__ void mma_bf16(float (&d)[4], std::uint32_t a0, std::uint32_t a1,
                                          std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
                                          std::uint32_t b1) {
@@ -131,20 +215,71 @@ __device__ __forceinline__ void mma_bf16(float (&d)[4], std::uint32_t a0, std::u
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-struct Frag {
+template <int FMT>
+struct FragT {
     ChunkNvfp4 r0, r1;
     std::uint32_t x[16];
 };
 
-template <int K>
-__device__ __forceinline__ void load_w(Frag& f, const std::uint8_t* codes,
+template <>
+struct FragT<kFp8> {
+    ChunkFp8 r0, r1;
+    std::uint32_t x[16];
+};
+
+template <>
+struct FragT<kQ8> {
+    uint2 q0[4], q1[4];  // 8 codes of each of the 4 blocks, rows g and g + 8
+    uint2 s0, s1;        // the 4 F16 block scales of rows g and g + 8
+    std::uint32_t x[16];
+};
+
+// Weight bytes per row: K/2 packed E2M1 nibbles (NVFP4) or K one-byte codes (FP8, Q8).
+template <int K, int FMT>
+constexpr int kRowBytes = FMT == kNvfp4 ? K / 2 : K;
+
+// c = 4 * G + t: 128-column group G and lane t (see the Q8 note above for its column mapping).
+template <int K, int FMT>
+__device__ __forceinline__ void load_w(FragT<FMT>& f, const std::uint8_t* codes,
                                        const std::uint8_t* scales, int c, std::uint64_t pol) {
-    constexpr int CB = K / 2, SB = K / 16;
-    f.r0 = load_chunk(codes, scales, c, pol);
-    f.r1 = load_chunk(codes + 8 * CB, scales + 8 * SB, c, pol);
+    if constexpr (FMT == kQ8) {
+        constexpr int SB = K / 16;  // K/32 F16 scales per row
+        const int G = c >> 2, t = c & 3;
+        const std::uint8_t* p = codes + 128 * G + 8 * t;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            f.q0[j] = ld_stream8(p + 32 * j, pol);
+            f.q1[j] = ld_stream8(p + 32 * j + 8 * K, pol);
+        }
+        f.s0 = ld_stream8(scales + 8 * G, pol);
+        f.s1 = ld_stream8(scales + 8 * SB + 8 * G, pol);
+    } else if constexpr (FMT == kFp8) {
+        f.r0 = load_chunk_fp8(codes, c, pol);
+        f.r1 = load_chunk_fp8(codes + 8 * K, c, pol);
+    } else {
+        constexpr int CB = K / 2, SB = K / 16;
+        f.r0 = load_chunk(codes, scales, c, pol);
+        f.r1 = load_chunk(codes + 8 * CB, scales + 8 * SB, c, pol);
+    }
 }
 
-__device__ __forceinline__ void load_x(Frag& f, const __nv_bfloat16* xrow, int c) {
+template <int FMT>
+__device__ __forceinline__ void load_x(FragT<FMT>& f, const __nv_bfloat16* xrow, int c) {
+    if constexpr (FMT == kQ8) {
+        if (xrow) {
+            const int G = c >> 2, t = c & 3;
+            const std::uint8_t* xp = reinterpret_cast<const std::uint8_t*>(xrow + 128 * G + 8 * t);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint4 q = ld_dep(xp + 64 * j);
+                f.x[4 * j] = q.x, f.x[4 * j + 1] = q.y, f.x[4 * j + 2] = q.z, f.x[4 * j + 3] = q.w;
+            }
+        } else {
+#pragma unroll
+            for (int v = 0; v < 16; ++v) f.x[v] = 0;
+        }
+        return;
+    }
     if (xrow) {
         const std::uint8_t* xp = reinterpret_cast<const std::uint8_t*>(xrow + 32 * c);
 #pragma unroll
@@ -160,16 +295,9 @@ __device__ __forceinline__ void load_x(Frag& f, const __nv_bfloat16* xrow, int c
 
 // pdl_wait / pdl_trigger / pdl_coherent / pdl_load_settled come from kernels/common/pdl.cuh.
 
-__device__ __forceinline__ void mma_frag(const Frag& f, float (&d)[4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    std::uint32_t a[16], b[16];
-    decode_nvfp4(f.r0, a);
-    decode_nvfp4(f.r1, b);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        mma_bf16(d, a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], f.x[2 * i], f.x[2 * i + 1]);
-    }
-#else
+#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000)
+// Ampere/Ada NVFP4 path (no native E2M1 conversion).
+__device__ __forceinline__ void mma_frag_nvfp4_sw(const FragT<kNvfp4>& f, float (&d)[4]) {
     // Stream one 32-bit code word (8 weights = 2 MMAs) at a time on Ampere/Ada to avoid keeping
     // 32 decoded BF16x2 registers live simultaneously alongside double-buffered Frag loads.
     const std::uint32_t s0_raw = f16x2_from_e4m3x2(f.r0.s);
@@ -205,7 +333,42 @@ __device__ __forceinline__ void mma_frag(const Frag& f, float (&d)[4]) {
             mma_bf16(d, a0, b0, a1, b1, f.x[2 * idx], f.x[2 * idx + 1]);
         }
     }
+}
 #endif
+
+__device__ __forceinline__ void mma_frag(const FragT<kQ8>& f, float (&d)[4]) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        std::uint32_t a[4], b[4];
+        decode_s8x8(f.q0[j], a);
+        decode_s8x8(f.q1[j], b);
+        float dj[4] = {0.f, 0.f, 0.f, 0.f};
+        mma_bf16(dj, a[0], b[0], a[1], b[1], f.x[4 * j], f.x[4 * j + 1]);
+        mma_bf16(dj, a[2], b[2], a[3], b[3], f.x[4 * j + 2], f.x[4 * j + 3]);
+        const float s_lo = f16_scale(f.s0, j), s_hi = f16_scale(f.s1, j);
+        d[0] = fmaf(dj[0], s_lo, d[0]);
+        d[1] = fmaf(dj[1], s_lo, d[1]);
+        d[2] = fmaf(dj[2], s_hi, d[2]);
+        d[3] = fmaf(dj[3], s_hi, d[3]);
+    }
+}
+
+template <int FMT>
+__device__ __forceinline__ void mma_frag(const FragT<FMT>& f, float (&d)[4]) {
+#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000)
+    if constexpr (FMT == kNvfp4) {
+        mma_frag_nvfp4_sw(f, d);
+    } else
+#endif
+    {
+        std::uint32_t a[16], b[16];
+        decode_w(f.r0, a);
+        decode_w(f.r1, b);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            mma_bf16(d, a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], f.x[2 * i], f.x[2 * i + 1]);
+        }
+    }
 }
 
 __device__ __forceinline__ std::uint64_t slot_mask(int e, int lo, int hi) {
@@ -302,13 +465,17 @@ __global__ __launch_bounds__(32) void moe_route_decode_kernel(const float* __res
 
 // --------------------------------------------------------------------------------------- moe_up
 
+// kFp8: w holds row-scaled E4M3 codes, gate_factor the FP32 row multipliers [256][1024]; ws and
+// up_factor are unused. kQ8: w holds int8 codes, ws the F16 block scales; no factors.
+template <int FMT>
 __global__ void __launch_bounds__(UP_WARPS * 32, UP_WARPS == 4 ? 6 : (UP_WARPS == 8 ? 4 : 2))
 moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict__ idx,
                      const std::uint8_t* __restrict__ w, const std::uint8_t* __restrict__ ws,
                      const float* __restrict__ gate_factor, const float* __restrict__ up_factor,
                      int M, __nv_bfloat16* __restrict__ out) {
     constexpr int K = H, R = 2 * I;
-    constexpr int CB = K / 2, SB = K / 16;
+    constexpr int CB = kRowBytes<K, FMT>, SB = K / 16;
+    using Frag = FragT<FMT>;
     __shared__ float red[UP_WARPS][32][4];
 
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -326,13 +493,21 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
     const std::size_t row = static_cast<std::size_t>(e) * R + tile * TILE + g;
     const bool on = g < M && ((mask >> (8 * g)) & 0xffu);
     const __nv_bfloat16* xrow = on ? x + static_cast<std::size_t>(g) * K : nullptr;
-    const float factor = (g & 1) ? up_factor[e] : gate_factor[e];
+    float factor_lo, factor_hi;  // rows g and g + 8 of this tile
+    if constexpr (FMT == kFp8) {
+        factor_lo = gate_factor[row];
+        factor_hi = gate_factor[row + 8];
+    } else if constexpr (FMT == kQ8) {
+        factor_lo = factor_hi = 1.f;
+    } else {
+        factor_lo = factor_hi = (g & 1) ? up_factor[e] : gate_factor[e];
+    }
     const std::uint64_t wpol = l2::policy<WEIGHT_L2>();
     const std::uint8_t* wrow = w + row * CB;
-    const std::uint8_t* wsrow = ws + row * SB;
+    const std::uint8_t* wsrow = FMT == kFp8 ? nullptr : ws + row * SB;
 
     Frag nxt;
-    load_w<K>(nxt, wrow, wsrow, 4 * warp + t, wpol);
+    load_w<K, FMT>(nxt, wrow, wsrow, 4 * warp + t, wpol);
     load_x(nxt, xrow, 4 * warp + t);
     float d[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -340,7 +515,7 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
         const Frag cur = nxt;
         if (it + 1 < UP_ITERS) {
             const int cn = 4 * (warp + (it + 1) * UP_WARPS) + t;
-            load_w<K>(nxt, wrow, wsrow, cn, wpol);
+            load_w<K, FMT>(nxt, wrow, wsrow, cn, wpol);
             load_x(nxt, xrow, cn);
         }
         mma_frag(cur, d);
@@ -355,8 +530,8 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
         for (int ww = 0; ww < UP_WARPS; ++ww)
 #pragma unroll
             for (int v = 0; v < 4; ++v) s[v] += red[ww][lane][v];
-#pragma unroll
-        for (int v = 0; v < 4; ++v) s[v] *= factor;
+        s[0] *= factor_lo, s[1] *= factor_lo;
+        s[2] *= factor_hi, s[3] *= factor_hi;
         const float u0 = __shfl_xor_sync(0xffffffffu, s[0], 4);
         const float u1 = __shfl_xor_sync(0xffffffffu, s[1], 4);
         const float u2 = __shfl_xor_sync(0xffffffffu, s[2], 4);
@@ -396,7 +571,9 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
 
 // ------------------------------------------------------------------------------------- moe_down
 
-template <int MaxM, int DownPar = DOWN_PAR>
+// kFp8: w holds row-scaled E4M3 codes, wfactor the FP32 row multipliers [256][2048]; ws is unused.
+// kQ8: w holds int8 codes, ws the F16 block scales; wfactor is unused.
+template <int MaxM, int FMT, int DownPar = DOWN_PAR>
 __global__ void __launch_bounds__(DOWN_GROUPS * DownPar * 32)
 moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ idx,
                                const float* __restrict__ wts, const std::uint8_t* __restrict__ w,
@@ -405,8 +582,9 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
                                const float* __restrict__ y_shared, const float* __restrict__ inj,
                                float* __restrict__ X) {
     constexpr int K = I, R = H;
-    constexpr int CB = K / 2, SB = K / 16;
+    constexpr int CB = kRowBytes<K, FMT>, SB = K / 16;
     constexpr int kDownWarps = DOWN_GROUPS * DownPar;
+    using Frag = FragT<FMT>;
     constexpr int kPartStages = 2;
     constexpr int kYbufStride = TILE + 2;  // 18 floats -> 8*18=144=16 mod 32 -> zero bank conflicts on epilogue reads
     __shared__ float part[kPartStages][kDownWarps][32][4];
@@ -448,7 +626,7 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
     auto load = [&](int u, Frag& f) {
         const int e = uexp[u];
         const std::size_t row = static_cast<std::size_t>(e) * R + tile * TILE + g;
-        load_w<K>(f, w + row * CB, ws + row * SB, c, wpol);
+        load_w<K, FMT>(f, w + row * CB, FMT == kFp8 ? nullptr : ws + row * SB, c, wpol);
     };
 
     Frag nxt;
@@ -496,15 +674,24 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
         if (threadIdx.x < DownPar * 32 && base + (threadIdx.x >> 5) < U) {
             const int pp = threadIdx.x >> 5;
             const int uu = base + pp;
-            const float wf = wfactor[uexp[uu]];
+            float wf_lo, wf_hi;  // rows g and g + 8 of this tile
+            if constexpr (FMT == kFp8) {
+                const std::size_t frow = static_cast<std::size_t>(uexp[uu]) * R + tile * TILE + g;
+                wf_lo = wfactor[frow];
+                wf_hi = wfactor[frow + 8];
+            } else if constexpr (FMT == kQ8) {
+                wf_lo = wf_hi = 1.f;
+            } else {
+                wf_lo = wf_hi = wfactor[uexp[uu]];
+            }
             const std::uint64_t um = umask[uu];
             float s[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int j = 0; j < DOWN_GROUPS; ++j)
 #pragma unroll
                 for (int v = 0; v < 4; ++v) s[v] += part[st][pp * DOWN_GROUPS + j][lane][v];
-#pragma unroll
-            for (int v = 0; v < 4; ++v) s[v] *= wf;
+            s[0] *= wf_lo, s[1] *= wf_lo;
+            s[2] *= wf_hi, s[3] *= wf_hi;
             const int n0 = 2 * t;
             const int n1 = 2 * t + 1;
             if (n0 < MaxM) {
@@ -602,11 +789,26 @@ void moe_route_decode(const float* router_logits, std::int32_t router_ld, std::i
 void moe_up_decode(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* idx,
                    const Nvfp4Experts& experts, __nv_bfloat16* act, bool pdl, cudaStream_t stream) {
     require(M >= 1 && M <= MAXM, "moe_up_decode: M must be in 1..8");
+    const dim3 grid(2 * I / TILE, M * TOPK);
+    if (experts.q8) {
+        require(x && idx && experts.w13 && experts.w13_scale && act, "moe_up_decode: null pointer");
+        launch_pdl(moe_up_decode_kernel<kQ8>, grid, UP_WARPS * 32, pdl, stream, x, idx, experts.w13,
+                   experts.w13_scale, static_cast<const float*>(nullptr),
+                   static_cast<const float*>(nullptr), int(M), act);
+        return;
+    }
+    if (experts.fp8) {
+        require(x && idx && experts.w13 && experts.w13_row_scale && act,
+                "moe_up_decode: null pointer");
+        launch_pdl(moe_up_decode_kernel<kFp8>, grid, UP_WARPS * 32, pdl, stream, x, idx,
+                   experts.w13, static_cast<const std::uint8_t*>(nullptr), experts.w13_row_scale,
+                   static_cast<const float*>(nullptr), int(M), act);
+        return;
+    }
     require(x && idx && experts.w13 && experts.w13_scale && experts.w13_gate_factor &&
                 experts.w13_up_factor && act,
             "moe_up_decode: null pointer");
-    const dim3 grid(2 * I / TILE, M * TOPK);
-    launch_pdl(moe_up_decode_kernel, grid, UP_WARPS * 32, pdl, stream, x, idx, experts.w13,
+    launch_pdl(moe_up_decode_kernel<kNvfp4>, grid, UP_WARPS * 32, pdl, stream, x, idx, experts.w13,
                experts.w13_scale, experts.w13_gate_factor, experts.w13_up_factor, int(M), act);
 }
 
@@ -614,26 +816,56 @@ void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std
                              const float* wts, const Nvfp4Experts& experts, const float* y_shared,
                              const float* inj, float* X, bool pdl, cudaStream_t stream) {
     require(M >= 1 && M <= MAXM, "moe_down_combine_decode: M must be in 1..8");
+    if (experts.q8) {
+        require(act && idx && wts && experts.w2 && experts.w2_scale && inj && X,
+                "moe_down_combine_decode: null pointer");
+        const float* no_factor = nullptr;
+        if (M <= 4) {
+            launch_pdl(moe_down_combine_decode_kernel<4, kQ8>, dim3(H / TILE), DOWN_WARPS * 32, pdl,
+                       stream, act, idx, wts, experts.w2, experts.w2_scale, no_factor, int(M),
+                       y_shared, inj, X);
+        } else {
+            launch_pdl(moe_down_combine_decode_kernel<MAXM, kQ8>, dim3(H / TILE), DOWN_WARPS * 32,
+                       pdl, stream, act, idx, wts, experts.w2, experts.w2_scale, no_factor, int(M),
+                       y_shared, inj, X);
+        }
+        return;
+    }
+    if (experts.fp8) {
+        require(act && idx && wts && experts.w2 && experts.w2_row_scale && inj && X,
+                "moe_down_combine_decode: null pointer");
+        const std::uint8_t* no_scales = nullptr;
+        if (M <= 4) {
+            launch_pdl(moe_down_combine_decode_kernel<4, kFp8>, dim3(H / TILE), DOWN_WARPS * 32,
+                       pdl, stream, act, idx, wts, experts.w2, no_scales, experts.w2_row_scale,
+                       int(M), y_shared, inj, X);
+        } else {
+            launch_pdl(moe_down_combine_decode_kernel<MAXM, kFp8>, dim3(H / TILE),
+                       DOWN_WARPS * 32, pdl, stream, act, idx, wts, experts.w2, no_scales,
+                       experts.w2_row_scale, int(M), y_shared, inj, X);
+        }
+        return;
+    }
     require(act && idx && wts && experts.w2 && experts.w2_scale && experts.w2_factor && inj && X,
             "moe_down_combine_decode: null pointer");
     const bool use_par2 = !current_device_supports_cluster();
     if (M <= 4) {
         if (use_par2) {
-            launch_pdl(moe_down_combine_decode_kernel<4, 2>, dim3(H / TILE), DOWN_GROUPS * 2 * 32,
+            launch_pdl(moe_down_combine_decode_kernel<4, kNvfp4, 2>, dim3(H / TILE), DOWN_GROUPS * 2 * 32,
                        pdl, stream, act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor,
                        int(M), y_shared, inj, X);
         } else {
-            launch_pdl(moe_down_combine_decode_kernel<4, DOWN_PAR>, dim3(H / TILE), DOWN_WARPS * 32,
+            launch_pdl(moe_down_combine_decode_kernel<4, kNvfp4, DOWN_PAR>, dim3(H / TILE), DOWN_WARPS * 32,
                        pdl, stream, act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor,
                        int(M), y_shared, inj, X);
         }
     } else {
         if (use_par2) {
-            launch_pdl(moe_down_combine_decode_kernel<MAXM, 2>, dim3(H / TILE),
+            launch_pdl(moe_down_combine_decode_kernel<MAXM, kNvfp4, 2>, dim3(H / TILE),
                        DOWN_GROUPS * 2 * 32, pdl, stream, act, idx, wts, experts.w2,
                        experts.w2_scale, experts.w2_factor, int(M), y_shared, inj, X);
         } else {
-            launch_pdl(moe_down_combine_decode_kernel<MAXM, DOWN_PAR>, dim3(H / TILE),
+            launch_pdl(moe_down_combine_decode_kernel<MAXM, kNvfp4, DOWN_PAR>, dim3(H / TILE),
                        DOWN_WARPS * 32, pdl, stream, act, idx, wts, experts.w2, experts.w2_scale,
                        experts.w2_factor, int(M), y_shared, inj, X);
         }

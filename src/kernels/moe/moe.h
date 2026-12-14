@@ -37,6 +37,25 @@ struct Nvfp4Experts {
     const std::uint8_t* w2            = nullptr;  // [256][2048][256]
     const std::uint8_t* w2_scale      = nullptr;  // [256][2048][32]
     const float* w2_factor            = nullptr;  // [256]
+
+    // Row-scaled FP8 (E4M3) routed experts (fp8 == true). The same kernels then read:
+    //   w13            u8  [256][1024][2048]  one E4M3 code per element, row 2i = gate i, 2i+1 = up i
+    //   w13_row_scale  f32 [256][1024]        W[e][r][c] = e4m3(w13[e][r][c]) * w13_row_scale[e][r]
+    //   w2             u8  [256][2048][512]
+    //   w2_row_scale   f32 [256][2048]
+    // w13_scale / w2_scale and the per-expert factors are unused.
+    bool fp8                          = false;
+    const float* w13_row_scale        = nullptr;
+    const float* w2_row_scale         = nullptr;
+
+    // GGUF Q8_0 routed experts (q8 == true): value = int8 code * F16 scale of its block of 32
+    // consecutive columns. The same kernels then read:
+    //   w13        s8   [256][1024][2048]  row 2i = gate i, row 2i+1 = up i
+    //   w13_scale  f16  [256][1024][64]    (128 bytes per row, as for NVFP4)
+    //   w2         s8   [256][2048][512]
+    //   w2_scale   f16  [256][2048][16]    (32 bytes per row)
+    // The per-expert factors and row scales are unused.
+    bool q8                           = false;
 };
 
 // ------------------------------------------------------------------------------------- decode

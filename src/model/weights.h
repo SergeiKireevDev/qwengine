@@ -162,6 +162,10 @@ public:
         return dense_.bytes + bf16_.bytes + draft_.bytes;
     }
     [[nodiscard]] std::uint64_t experts_vram_bytes() const noexcept { return experts_.bytes; }
+    // True when the main routed experts were loaded as row-scaled FP8 instead of NVFP4.
+    [[nodiscard]] bool fp8_experts() const noexcept { return fp8_experts_; }
+    // True when they were loaded as GGUF Q8_0 (int8 + F16 scale per 32 columns).
+    [[nodiscard]] bool q8_experts() const noexcept { return q8_experts_; }
     [[nodiscard]] std::uint64_t vram_bytes() const noexcept {
         return dense_.bytes + bf16_.bytes + experts_.bytes + draft_.bytes + embed_dev_.bytes;
     }
@@ -171,7 +175,9 @@ public:
 private:
     DeviceBuffer dense_;
     DeviceBuffer bf16_;
-    DeviceBuffer experts_;  // 40 main layers (+ optional MTP layer) NVFP4 experts
+    DeviceBuffer experts_;  // 40 main layers (NVFP4 or row-scaled FP8) + optional NVFP4 MTP layer
+    bool fp8_experts_ = false;
+    bool q8_experts_  = false;
     DeviceBuffer embed_dev_;
     HostRegion embed_;
     std::array<LayerWeights, dims::kLayers> layers_{};

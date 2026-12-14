@@ -503,7 +503,10 @@ std::string ModelRuntime::summary() const {
     std::ostringstream o;
     o << std::fixed << std::setprecision(2)
       << "dense " << double(weights_.dense_vram_bytes()) / kGiB << " GiB, "
-      << "NVFP4 experts " << double(weights_.experts_vram_bytes()) / kGiB << " GiB, "
+      << (weights_.q8_experts()    ? "Q8_0 experts "
+          : weights_.fp8_experts() ? "FP8 experts "
+                                   : "NVFP4 experts ")
+      << double(weights_.experts_vram_bytes()) / kGiB << " GiB, "
       << "state " << double(state_->bytes()) / kGiB << " GiB, "
       << "workspace " << double(workspace_->bytes()) / kGiB << " GiB, "
       << "PLE " << (ple_in_vram() ? "vram " : (ple_store_->is_int4() ? "int4 " : "mmap "))

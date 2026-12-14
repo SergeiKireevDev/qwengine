@@ -68,6 +68,73 @@ kernels::Nvfp4Experts bind_experts(std::uint8_t* base) {
     return e;
 }
 
+// Per-layer row-scaled FP8 (E4M3) expert byte sizes: one code per element plus an FP32 multiplier
+// per weight row (see kernels::Nvfp4Experts::fp8). Written by tools/convert_fp8_experts.py as
+//   <layer>.mlp.experts.w13_fp8        U8  [256, 1024, 2048]   row 2i = gate i, row 2i+1 = up i
+//   <layer>.mlp.experts.w13_fp8_scale  F32 [256, 1024]
+//   <layer>.mlp.experts.w2_fp8         U8  [256, 2048, 512]
+//   <layer>.mlp.experts.w2_fp8_scale   F32 [256, 2048]
+struct Fp8ExpertLayerBytes {
+    static constexpr std::uint64_t kW13Codes =
+        std::uint64_t(kExperts) * (2 * kExpertInter) * kHidden;           // 512 MiB
+    static constexpr std::uint64_t kW13Scales =
+        std::uint64_t(kExperts) * (2 * kExpertInter) * sizeof(float);     // 1 MiB
+    static constexpr std::uint64_t kW2Codes =
+        std::uint64_t(kExperts) * kHidden * kExpertInter;                 // 256 MiB
+    static constexpr std::uint64_t kW2Scales =
+        std::uint64_t(kExperts) * kHidden * sizeof(float);                // 2 MiB
+
+    static constexpr std::uint64_t kOffW13Codes  = 0;
+    static constexpr std::uint64_t kOffW13Scales = align_up_u64(kOffW13Codes + kW13Codes);
+    static constexpr std::uint64_t kOffW2Codes   = align_up_u64(kOffW13Scales + kW13Scales);
+    static constexpr std::uint64_t kOffW2Scales  = align_up_u64(kOffW2Codes + kW2Codes);
+    static constexpr std::uint64_t kTotal        = align_up_u64(kOffW2Scales + kW2Scales);
+};
+
+kernels::Nvfp4Experts bind_fp8_experts(std::uint8_t* base) {
+    kernels::Nvfp4Experts e{};
+    e.fp8           = true;
+    e.w13           = base + Fp8ExpertLayerBytes::kOffW13Codes;
+    e.w13_row_scale = reinterpret_cast<const float*>(base + Fp8ExpertLayerBytes::kOffW13Scales);
+    e.w2            = base + Fp8ExpertLayerBytes::kOffW2Codes;
+    e.w2_row_scale  = reinterpret_cast<const float*>(base + Fp8ExpertLayerBytes::kOffW2Scales);
+    return e;
+}
+
+// Per-layer GGUF Q8_0 expert byte sizes: one int8 code per element plus an F16 scale per block of
+// 32 consecutive columns (see kernels::Nvfp4Experts::q8). Written by
+// tools/convert_gguf_q8_experts.py as
+//   <layer>.mlp.experts.w13_q8        I8  [256, 1024, 2048]   row 2i = gate i, row 2i+1 = up i
+//   <layer>.mlp.experts.w13_q8_scale  F16 [256, 1024, 64]
+//   <layer>.mlp.experts.w2_q8         I8  [256, 2048, 512]
+//   <layer>.mlp.experts.w2_q8_scale   F16 [256, 2048, 16]
+struct Q8ExpertLayerBytes {
+    static constexpr std::uint64_t kW13Codes =
+        std::uint64_t(kExperts) * (2 * kExpertInter) * kHidden;           // 512 MiB
+    static constexpr std::uint64_t kW13Scales =
+        std::uint64_t(kExperts) * (2 * kExpertInter) * (kHidden / 16);    // 32 MiB
+    static constexpr std::uint64_t kW2Codes =
+        std::uint64_t(kExperts) * kHidden * kExpertInter;                 // 256 MiB
+    static constexpr std::uint64_t kW2Scales =
+        std::uint64_t(kExperts) * kHidden * (kExpertInter / 16);          // 16 MiB
+
+    static constexpr std::uint64_t kOffW13Codes  = 0;
+    static constexpr std::uint64_t kOffW13Scales = align_up_u64(kOffW13Codes + kW13Codes);
+    static constexpr std::uint64_t kOffW2Codes   = align_up_u64(kOffW13Scales + kW13Scales);
+    static constexpr std::uint64_t kOffW2Scales  = align_up_u64(kOffW2Codes + kW2Codes);
+    static constexpr std::uint64_t kTotal        = align_up_u64(kOffW2Scales + kW2Scales);
+};
+
+kernels::Nvfp4Experts bind_q8_experts(std::uint8_t* base) {
+    kernels::Nvfp4Experts e{};
+    e.q8        = true;
+    e.w13       = base + Q8ExpertLayerBytes::kOffW13Codes;
+    e.w13_scale = base + Q8ExpertLayerBytes::kOffW13Scales;
+    e.w2        = base + Q8ExpertLayerBytes::kOffW2Codes;
+    e.w2_scale  = base + Q8ExpertLayerBytes::kOffW2Scales;
+    return e;
+}
+
 // Tracks two linear arenas during layout (pass 1: size, pass 2: bind & upload).
 struct DenseBuilder {
     std::uint64_t dense_cur = 0;
@@ -278,8 +345,18 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     if (options.dense_bf16 && b.bf16_cur > 0) {
         w.bf16_ = DeviceBuffer(align_up_u64(b.bf16_cur));
     }
-    const std::uint64_t total_expert_layers = std::uint64_t(kLayers) + (has_mtp ? 1u : 0u);
-    w.experts_ = DeviceBuffer(total_expert_layers * ExpertLayerBytes::kTotal);
+    // Main routed experts are NVFP4 (per-expert tensors), row-scaled FP8 or GGUF Q8_0 (fused
+    // per-layer tensors from tools/convert_fp8_experts.py / convert_gguf_q8_experts.py); the MTP
+    // layer is always NVFP4.
+    const bool q8_experts  = model.contains(hfp + "layers.0.mlp.experts.w13_q8");
+    const bool fp8_experts = !q8_experts && model.contains(hfp + "layers.0.mlp.experts.w13_fp8");
+    const std::uint64_t main_layer_bytes =
+        q8_experts ? Q8ExpertLayerBytes::kTotal
+                   : (fp8_experts ? Fp8ExpertLayerBytes::kTotal : ExpertLayerBytes::kTotal);
+    w.q8_experts_ = q8_experts;
+    w.experts_ = DeviceBuffer(std::uint64_t(kLayers) * main_layer_bytes +
+                              (has_mtp ? ExpertLayerBytes::kTotal : 0u));
+    w.fp8_experts_ = fp8_experts;
 
     auto* d_base   = static_cast<std::uint8_t*>(w.dense_.p);
     auto* d16_base = static_cast<std::uint8_t*>(w.bf16_.p);
@@ -427,8 +504,91 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         bytes_read += expect_bytes;
     }
 
-    // 3. Load 40 main layers' NVFP4 routed experts (interleaving gate/up rows into w13).
-    {
+    // 3a. Row-scaled FP8 or Q8_0 routed experts: four fused tensors per layer, already in device
+    // layout.
+    if (fp8_experts || q8_experts) {
+        PinnedHostBuffer layer_host(main_layer_bytes);
+        auto* h_layer = static_cast<std::uint8_t*>(layer_host.data());
+        auto* d_exps  = static_cast<std::uint8_t*>(w.experts_.p);
+        const int nthreads = std::clamp(options.read_threads, 1, 16);
+        struct Part {
+            const char* suffix;
+            const char* dtype;
+            std::uint64_t bytes, off;
+        };
+        const Part fp8_parts[4] = {
+            {"w13_fp8", "U8", Fp8ExpertLayerBytes::kW13Codes, Fp8ExpertLayerBytes::kOffW13Codes},
+            {"w13_fp8_scale", "F32", Fp8ExpertLayerBytes::kW13Scales,
+             Fp8ExpertLayerBytes::kOffW13Scales},
+            {"w2_fp8", "U8", Fp8ExpertLayerBytes::kW2Codes, Fp8ExpertLayerBytes::kOffW2Codes},
+            {"w2_fp8_scale", "F32", Fp8ExpertLayerBytes::kW2Scales,
+             Fp8ExpertLayerBytes::kOffW2Scales},
+        };
+        const Part q8_parts[4] = {
+            {"w13_q8", "I8", Q8ExpertLayerBytes::kW13Codes, Q8ExpertLayerBytes::kOffW13Codes},
+            {"w13_q8_scale", "F16", Q8ExpertLayerBytes::kW13Scales,
+             Q8ExpertLayerBytes::kOffW13Scales},
+            {"w2_q8", "I8", Q8ExpertLayerBytes::kW2Codes, Q8ExpertLayerBytes::kOffW2Codes},
+            {"w2_q8_scale", "F16", Q8ExpertLayerBytes::kW2Scales, Q8ExpertLayerBytes::kOffW2Scales},
+        };
+        const Part* parts = q8_experts ? q8_parts : fp8_parts;
+        constexpr std::uint64_t kPiece = std::uint64_t(32) << 20;
+        struct Piece {
+            const SafetensorsFile* file;
+            std::uint64_t src, bytes;
+            std::uint8_t* dst;
+        };
+        for (int l = 0; l < kLayers; ++l) {
+            const std::string lpfx = hfp + "layers." + std::to_string(l) + ".mlp.experts.";
+            std::vector<Piece> pieces;
+            std::uint64_t layer_bytes = 0;
+            for (int pi = 0; pi < 4; ++pi) {
+                const Part& part = parts[pi];
+                const auto ref = model.at(lpfx + part.suffix);
+                if (ref->dtype != part.dtype || ref->bytes != part.bytes) {
+                    throw std::runtime_error("weights: " + lpfx + part.suffix +
+                                             " shape/dtype mismatch for fused experts");
+                }
+                for (std::uint64_t o = 0; o < part.bytes; o += kPiece) {
+                    pieces.push_back({ref.file, ref->offset + o, std::min(kPiece, part.bytes - o),
+                                      h_layer + part.off + o});
+                }
+                layer_bytes += part.bytes;
+            }
+            std::atomic<std::size_t> next{0};
+            std::exception_ptr err;
+            std::mutex err_mu;
+            auto worker = [&] {
+                try {
+                    while (true) {
+                        const std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= pieces.size()) break;
+                        pieces[i].file->read_range(pieces[i].src, pieces[i].bytes, pieces[i].dst);
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!err) err = std::current_exception();
+                }
+            };
+            std::vector<std::thread> pool;
+            pool.reserve(std::size_t(nthreads));
+            for (int t = 0; t < nthreads; ++t) pool.emplace_back(worker);
+            for (auto& th : pool) th.join();
+            if (err) std::rethrow_exception(err);
+
+            std::uint8_t* d_layer = d_exps + std::uint64_t(l) * main_layer_bytes;
+            CUDA_CHECK(cudaMemcpyAsync(d_layer, h_layer, main_layer_bytes, cudaMemcpyHostToDevice,
+                                       stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            w.layers_[std::size_t(l)].experts =
+                q8_experts ? bind_q8_experts(d_layer) : bind_fp8_experts(d_layer);
+            bytes_read += layer_bytes;
+            h2d_bytes += main_layer_bytes;
+        }
+    }
+
+    // 3b. Load 40 main layers' NVFP4 routed experts (interleaving gate/up rows into w13).
+    if (!fp8_experts && !q8_experts) {
         PinnedHostBuffer layer_host(ExpertLayerBytes::kTotal);
         auto* h_layer = static_cast<std::uint8_t*>(layer_host.data());
         auto* d_exps  = static_cast<std::uint8_t*>(w.experts_.p);
@@ -520,7 +680,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     // and per-expert FP8-E4M3 block-128 weight + weight_scale_inv checkpoints).
     if (has_mtp) {
         auto* d_mtp = static_cast<std::uint8_t*>(w.experts_.p) +
-                      std::uint64_t(kLayers) * ExpertLayerBytes::kTotal;
+                      std::uint64_t(kLayers) * main_layer_bytes;
         if (model.contains("mtp.layers.0.mlp.experts.gate_up_proj")) {
             constexpr int kBatch = 32;
             {
@@ -682,12 +842,13 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     w.stats_.bytes_read   = bytes_read;
     w.stats_.h2d_bytes    = h2d_bytes;
     w.stats_.dense_vram   = w.dense_.bytes + w.bf16_.bytes;
-    w.stats_.experts_vram = std::uint64_t(kLayers) * ExpertLayerBytes::kTotal;
+    w.stats_.experts_vram = std::uint64_t(kLayers) * main_layer_bytes;
     w.stats_.mtp_vram     = has_mtp ? ExpertLayerBytes::kTotal : 0;
 
-    spdlog::info("loaded Qwen4-35B-A3B in {:.2f}s: dense {:.2f} GiB, experts {:.2f} GiB, mtp {:.2f} GiB, embed {:.2f} GiB ({})",
+    spdlog::info("loaded Qwen4-35B-A3B in {:.2f}s: dense {:.2f} GiB, {} experts {:.2f} GiB, mtp {:.2f} GiB, embed {:.2f} GiB ({})",
                  w.stats_.load_seconds,
                  double(w.stats_.dense_vram) / double(1ull << 30),
+                 q8_experts ? "Q8_0" : (fp8_experts ? "FP8" : "NVFP4"),
                  double(w.stats_.experts_vram) / double(1ull << 30),
                  double(w.stats_.mtp_vram) / double(1ull << 30),
                  double(w.embed_dev_.bytes ? w.embed_dev_.bytes : w.embed_.size()) / double(1ull << 30),

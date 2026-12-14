@@ -210,20 +210,43 @@ enum class Mode { Up, Down };
 
 constexpr int TN = 128, BK = 64, AS = 3, NT = 256, KCH = BK / 8;
 
-template <int K, int TM>
+__device__ __forceinline__ std::uint32_t bf16x2_from_e4m3x2(std::uint32_t v) {
+    const float2 f = e4m3x2_to_float2(static_cast<std::uint16_t>(v));
+    const __nv_bfloat162 b = __float22bfloat162_rn(f);
+    return *reinterpret_cast<const std::uint32_t*>(&b);
+}
+
+// Two int8 codes (low 16 bits of v) -> BF16x2: the FP32 of a small integer has at most 7 mantissa
+// bits, so its upper 16 bits are the exact BF16.
+__device__ __forceinline__ std::uint32_t bf16x2_from_s8x2(std::uint32_t v) {
+    const float lo = static_cast<float>(static_cast<int>(static_cast<std::int8_t>(v)));
+    const float hi = static_cast<float>(static_cast<int>(static_cast<std::int8_t>(v >> 8)));
+    return (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xffff0000u);
+}
+
+// Routed-expert weight formats (template parameter FMT).
+constexpr int kNvfp4 = 0;  // packed E2M1 nibbles + E4M3 scale per 16 + FP32 factor per expert
+constexpr int kFp8   = 1;  // E4M3 codes + FP32 multiplier per row
+constexpr int kQ8    = 2;  // GGUF Q8_0: int8 codes + F16 scale per block of 32 along the row
+
+// One-byte formats (FP8, Q8): a staged weight chunk covers 64 K-columns (one BK step) instead of
+// 128 and keeps the same 64-byte row footprint. Only NVFP4 stages its block scales in shared
+// memory: FP8 has none, and the Q8 F16 block scales (K/16 bytes per row, like the NVFP4 ones) are
+// read from global memory one BK step ahead, since staging them would exceed the 99 KiB limit.
+template <int K, int TM, int FMT>
 struct Cfg {
-    static constexpr int CODE_ROW = K / 2;
+    static constexpr int CODE_ROW = FMT == kNvfp4 ? K / 2 : K;
     static constexpr int SCALE_ROW = K / 16;
-    static constexpr int WK = 128;
-    static constexpr int R = WK / BK;   // 2
-    static constexpr int KC = K / WK;   // 16 (Up) or 4 (Down)
-    static constexpr int WS = TM <= 32 ? 6 : 3;
+    static constexpr int WK = FMT == kNvfp4 ? 128 : 64;
+    static constexpr int R = WK / BK;   // 2 (NVFP4) or 1
+    static constexpr int KC = K / WK;   // NVFP4: 16 (Up) or 4 (Down); one-byte formats: 32 or 8
+    static constexpr int WS = TM <= 32 ? 6 : (FMT == kNvfp4 ? 3 : 4);
     static_assert(R * (WS - 1) >= AS);
-    static constexpr int WCODE = WK / 2;       // 64
+    static constexpr int WCODE = FMT == kNvfp4 ? WK / 2 : WK;  // 64 bytes per row per chunk
     static constexpr int WSTRIDE = WCODE + 16; // 80
     static constexpr int W_BYTES = TN * WSTRIDE;
     static constexpr int A_BYTES = TM * BK * 2;
-    static constexpr int SC_BYTES = TN * SCALE_ROW;
+    static constexpr int SC_BYTES = FMT == kNvfp4 ? TN * SCALE_ROW : 0;
     static constexpr int OFF_W = AS * A_BYTES;
     static constexpr int OFF_SC = OFF_W + WS * W_BYTES;
     static constexpr int SMEM = (OFF_SC + SC_BYTES + 15) / 16 * 16;
@@ -233,8 +256,8 @@ struct Cfg {
 struct GemmArgs {
     const std::uint8_t* codes = nullptr;
     const std::uint8_t* scales = nullptr;
-    const float* factors0 = nullptr;  // gate_factor (Up) or w2_factor (Down)
-    const float* factors1 = nullptr;  // up_factor (Up) or w2_factor (Down)
+    const float* factors0 = nullptr;  // gate_factor (Up) or w2_factor (Down); FP8: row scales
+    const float* factors1 = nullptr;  // up_factor (Up) or w2_factor (Down); FP8: unused
     const std::uint16_t* a = nullptr;
     MoePrefillWorkspace w;
     std::uint16_t* out = nullptr;
@@ -261,11 +284,45 @@ __device__ __forceinline__ void mma_step(float (&acc)[TM / 16][2][4], const std:
     }
 }
 
-template <Mode MODE, int K, int TM>
+// Q8: per (token-row tile, 32-column block) the exact integer products are accumulated in FP32 and
+// scaled by the block's F16 scale of each weight row before joining acc. sq[blk][nt][j] is the
+// scale of weight row (2c + j) of n-tile nt for block blk of this BK step.
+template <int MT, int TM, class After>
+__device__ __forceinline__ void mma_step_q8(float (&acc)[TM / 16][2][4], const std::uint16_t* A,
+                                            const unsigned (&b)[BK / 16][2][2],
+                                            const float (&sq)[BK / 32][2][2], int lane,
+                                            After&& after) {
+#pragma unroll
+    for (int blk = 0; blk < BK / 32; ++blk) {
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            unsigned a0[4], a1[4];
+            ldmatrix_x4(a0[0], a0[1], a0[2], a0[3],
+                        smem_addr(A + swz<KCH>(mt * 16 + (lane & 15), (2 * blk) * 2 + (lane >> 4))));
+            ldmatrix_x4(a1[0], a1[1], a1[2], a1[3],
+                        smem_addr(A + swz<KCH>(mt * 16 + (lane & 15),
+                                               (2 * blk + 1) * 2 + (lane >> 4))));
+            float t0[4] = {0.f, 0.f, 0.f, 0.f}, t1[4] = {0.f, 0.f, 0.f, 0.f};
+            mma_bf16(t0, a0, b[2 * blk][0][0], b[2 * blk][0][1]);
+            mma_bf16(t1, a0, b[2 * blk][1][0], b[2 * blk][1][1]);
+            mma_bf16(t0, a1, b[2 * blk + 1][0][0], b[2 * blk + 1][0][1]);
+            mma_bf16(t1, a1, b[2 * blk + 1][1][0], b[2 * blk + 1][1][1]);
+#pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                acc[mt][0][v] = fmaf(t0[v], sq[blk][0][v & 1], acc[mt][0][v]);
+                acc[mt][1][v] = fmaf(t1[v], sq[blk][1][v & 1], acc[mt][1][v]);
+            }
+        }
+        after(2 * blk);
+        after(2 * blk + 1);
+    }
+}
+
+template <Mode MODE, int K, int TM, int FMT>
 __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
     constexpr int KS = K / BK;
     constexpr int NE = MODE == Mode::Up ? 2 * kInter : kHidden;
-    using C = Cfg<K, TM>;
+    using C = Cfg<K, TM, FMT>;
     extern __shared__ __align__(128) unsigned char smem[];
     unsigned char* a_smem = smem;
     unsigned char* w_smem = smem + C::OFF_W;
@@ -280,7 +337,8 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
     const int n0 = (static_cast<int>(blockIdx.x) % NTILES_N) * TN;
     const std::uint8_t* code_tile = g.codes + (static_cast<std::int64_t>(e) * NE + n0) * C::CODE_ROW;
     const std::uint8_t* scale_tile =
-        g.scales + (static_cast<std::int64_t>(e) * NE + n0) * C::SCALE_ROW;
+        FMT == kFp8 ? nullptr
+                    : g.scales + (static_cast<std::int64_t>(e) * NE + n0) * C::SCALE_ROW;
 
     const std::uint16_t* arow[TM / 32];
 #pragma unroll
@@ -318,10 +376,13 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         cp_commit();
     };
 
-    for (int id = tid; id < C::SC_BYTES / 4; id += NT) {
-        cp_async4(sc_smem + id * 4,
-                  scale_tile + (id * 4 / C::SCALE_ROW) * static_cast<std::int64_t>(C::SCALE_ROW) +
-                      (id * 4) % C::SCALE_ROW);
+    if constexpr (FMT == kNvfp4) {
+        for (int id = tid; id < C::SC_BYTES / 4; id += NT) {
+            cp_async4(sc_smem + id * 4,
+                      scale_tile +
+                          (id * 4 / C::SCALE_ROW) * static_cast<std::int64_t>(C::SCALE_ROW) +
+                          (id * 4) % C::SCALE_ROW);
+        }
     }
 #pragma unroll
     for (int j = 0; j < C::WS - 1; ++j)
@@ -330,8 +391,11 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
     for (int j = 0; j < AS - 1; ++j) issue(j);
 
     const int c = lane & 3;
-    const float f0 = __ldg(g.factors0 + e);
-    const float f1 = MODE == Mode::Up ? __ldg(g.factors1 + e) : f0;
+    // FP8: per-row multipliers are read in the epilogue instead.
+    const float f0 = FMT != kNvfp4 ? 1.f : __ldg(g.factors0 + e);
+    const float f1 = FMT != kNvfp4 ? 1.f : (MODE == Mode::Up ? __ldg(g.factors1 + e) : f0);
+    const float* row_scale_tile =
+        FMT == kFp8 ? g.factors0 + (static_cast<std::int64_t>(e) * NE + n0) : nullptr;
     const int mact = min((n + 15) / 16, TM / 16);
     float acc[TM / 16][2][4];
 #pragma unroll
@@ -341,17 +405,33 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
             acc[a][b][0] = acc[a][b][1] = acc[a][b][2] = acc[a][b][3] = 0.f;
 
     auto scales_of = [&](int ks, __nv_bfloat162 (&sc)[2][4]) {
+        if constexpr (FMT == kNvfp4) {
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int row = warp * 16 + nt * 8 + (lane >> 2);
+                const std::uint32_t s4 = *reinterpret_cast<const std::uint32_t*>(
+                    sc_smem + row * C::SCALE_ROW + ks * 4);
+                const float2 lo = e4m3x2_to_float2(std::uint16_t(s4 & 0xffff));
+                const float2 hi = e4m3x2_to_float2(std::uint16_t(s4 >> 16));
+                sc[nt][0] = __float2bfloat162_rn(lo.x);
+                sc[nt][1] = __float2bfloat162_rn(lo.y);
+                sc[nt][2] = __float2bfloat162_rn(hi.x);
+                sc[nt][3] = __float2bfloat162_rn(hi.y);
+            }
+        }
+    };
+    // Q8 block scales of BK step ks for this lane's two output weight rows per n-tile.
+    auto q8_scales_of = [&](int ks, float (&sq)[BK / 32][2][2]) {
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
-            const int row = warp * 16 + nt * 8 + (lane >> 2);
-            const std::uint32_t s4 =
-                *reinterpret_cast<const std::uint32_t*>(sc_smem + row * C::SCALE_ROW + ks * 4);
-            const float2 lo = e4m3x2_to_float2(std::uint16_t(s4 & 0xffff));
-            const float2 hi = e4m3x2_to_float2(std::uint16_t(s4 >> 16));
-            sc[nt][0] = __float2bfloat162_rn(lo.x);
-            sc[nt][1] = __float2bfloat162_rn(lo.y);
-            sc[nt][2] = __float2bfloat162_rn(hi.x);
-            sc[nt][3] = __float2bfloat162_rn(hi.y);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int row = warp * 16 + nt * 8 + 2 * c + j;
+                const std::uint32_t s2 = __ldg(reinterpret_cast<const std::uint32_t*>(
+                    scale_tile + static_cast<std::int64_t>(row) * C::SCALE_ROW + ks * 4));
+                sq[0][nt][j] = __half2float(__ushort_as_half(static_cast<unsigned short>(s2)));
+                sq[1][nt][j] = __half2float(__ushort_as_half(static_cast<unsigned short>(s2 >> 16)));
+            }
         }
     };
     // Native Blackwell NVFP4 -> BF16x2 decode without global factor (hoisted to FP32 epilogue):
@@ -359,29 +439,57 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
     auto decode = [&](int ks, int kk, const __nv_bfloat162 (&sc)[2][4], unsigned (&b)[BK / 16][2][2]) {
         const unsigned char* ws = w_smem + ((ks / C::R) % C::WS) * C::W_BYTES;
         const int kc = (ks % C::R) * BK + kk * 16;
+        if constexpr (FMT == kQ8) {
 #pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
-            const int row = warp * 16 + nt * 8 + (lane >> 2);
-            const __nv_bfloat162 s = sc[nt][kk];
-            const uint2 wd = *reinterpret_cast<const uint2*>(ws + row * C::WSTRIDE + kc / 2);
-            std::uint32_t h0, h1;
+            for (int nt = 0; nt < 2; ++nt) {
+                const int row = warp * 16 + nt * 8 + (lane >> 2);
+                const unsigned char* wp = ws + row * C::WSTRIDE + kc;
+                const std::uint32_t p0 = *reinterpret_cast<const std::uint16_t*>(wp + 2 * c);
+                const std::uint32_t p1 = *reinterpret_cast<const std::uint16_t*>(wp + 8 + 2 * c);
+                b[kk][nt][0] = bf16x2_from_s8x2(p0);
+                b[kk][nt][1] = bf16x2_from_s8x2(p1);
+                asm volatile("" : "+r"(b[kk][nt][0]), "+r"(b[kk][nt][1]));
+            }
+        } else if constexpr (FMT == kFp8) {
+            // 16 E4M3 codes per (row, kk): this lane's pairs are bytes [2c, 2c+1] and [8+2c, 9+2c].
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int row = warp * 16 + nt * 8 + (lane >> 2);
+                const unsigned char* wp = ws + row * C::WSTRIDE + kc;
+                const std::uint32_t p0 = *reinterpret_cast<const std::uint16_t*>(wp + 2 * c);
+                const std::uint32_t p1 = *reinterpret_cast<const std::uint16_t*>(wp + 8 + 2 * c);
+                b[kk][nt][0] = bf16x2_from_e4m3x2(p0);
+                b[kk][nt][1] = bf16x2_from_e4m3x2(p1);
+                asm volatile("" : "+r"(b[kk][nt][0]), "+r"(b[kk][nt][1]));
+            }
+        } else {
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int row = warp * 16 + nt * 8 + (lane >> 2);
+                const __nv_bfloat162 s = sc[nt][kk];
+                const uint2 wd = *reinterpret_cast<const uint2*>(ws + row * C::WSTRIDE + kc / 2);
+                std::uint32_t h0, h1;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-            h0 = bf16x2_from_e2m1x2((wd.x >> (8 * c)) & 0xffu);
-            h1 = bf16x2_from_e2m1x2((wd.y >> (8 * c)) & 0xffu);
+                h0 = bf16x2_from_e2m1x2((wd.x >> (8 * c)) & 0xffu);
+                h1 = bf16x2_from_e2m1x2((wd.y >> (8 * c)) & 0xffu);
 #else
-            const std::uint32_t two_bytes = detail::prmt_b32(
-                wd.x, wd.y, static_cast<std::uint32_t>(c) | (static_cast<std::uint32_t>(c + 4) << 4));
-            bf16x2_from_e2m1x2_pair_sw(two_bytes, h0, h1);
+                const std::uint32_t two_bytes = detail::prmt_b32(
+                    wd.x, wd.y,
+                    static_cast<std::uint32_t>(c) | (static_cast<std::uint32_t>(c + 4) << 4));
+                bf16x2_from_e2m1x2_pair_sw(two_bytes, h0, h1);
 #endif
-            const __nv_bfloat162 p0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h0), s);
-            const __nv_bfloat162 p1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h1), s);
-            b[kk][nt][0] = *reinterpret_cast<const unsigned*>(&p0);
-            b[kk][nt][1] = *reinterpret_cast<const unsigned*>(&p1);
-            asm volatile("" : "+r"(b[kk][nt][0]), "+r"(b[kk][nt][1]));
+                const __nv_bfloat162 p0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h0), s);
+                const __nv_bfloat162 p1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h1), s);
+                b[kk][nt][0] = *reinterpret_cast<const unsigned*>(&p0);
+                b[kk][nt][1] = *reinterpret_cast<const unsigned*>(&p1);
+                asm volatile("" : "+r"(b[kk][nt][0]), "+r"(b[kk][nt][1]));
+            }
         }
     };
 
     unsigned bcur[BK / 16][2][2], bnext[BK / 16][2][2];
+    float sq_cur[BK / 32][2][2], sq_next[BK / 32][2][2];
+    if constexpr (FMT == kQ8) q8_scales_of(0, sq_cur);
 #pragma unroll 1
     for (int ks = 0; ks < KS; ++ks) {
         cp_wait<AS - 2>();
@@ -403,6 +511,27 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         auto after = [&](int kk) {
             if (more) decode(ks + 1, kk, scn, bnext);
         };
+        if constexpr (FMT == kQ8) {
+            if (more) q8_scales_of(ks + 1, sq_next);
+            const auto& sq = sq_cur;
+            switch (mact) {
+            case 1: if constexpr (1 <= TM / 16) mma_step_q8<1, TM>(acc, A, bcur, sq, lane, after); break;
+            case 2: if constexpr (2 <= TM / 16) mma_step_q8<2, TM>(acc, A, bcur, sq, lane, after); break;
+            case 3: if constexpr (3 <= TM / 16) mma_step_q8<3, TM>(acc, A, bcur, sq, lane, after); break;
+            case 4: if constexpr (4 <= TM / 16) mma_step_q8<4, TM>(acc, A, bcur, sq, lane, after); break;
+            case 5: if constexpr (5 <= TM / 16) mma_step_q8<5, TM>(acc, A, bcur, sq, lane, after); break;
+            case 6: if constexpr (6 <= TM / 16) mma_step_q8<6, TM>(acc, A, bcur, sq, lane, after); break;
+            case 7: if constexpr (7 <= TM / 16) mma_step_q8<7, TM>(acc, A, bcur, sq, lane, after); break;
+            default: mma_step_q8<TM / 16, TM>(acc, A, bcur, sq, lane, after); break;
+            }
+#pragma unroll
+            for (int blk = 0; blk < BK / 32; ++blk)
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    sq_cur[blk][nt][0] = sq_next[blk][nt][0];
+                    sq_cur[blk][nt][1] = sq_next[blk][nt][1];
+                }
+        } else {
         switch (mact) {
         case 1: if constexpr (1 <= TM / 16) mma_step<1, TM>(acc, A, bcur, lane, after); break;
         case 2: if constexpr (2 <= TM / 16) mma_step<2, TM>(acc, A, bcur, lane, after); break;
@@ -412,6 +541,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         case 6: if constexpr (6 <= TM / 16) mma_step<6, TM>(acc, A, bcur, lane, after); break;
         case 7: if constexpr (7 <= TM / 16) mma_step<7, TM>(acc, A, bcur, lane, after); break;
         default: mma_step<TM / 16, TM>(acc, A, bcur, lane, after); break;
+        }
         }
 #pragma unroll
         for (int kk = 0; kk < BK / 16; ++kk)
@@ -433,8 +563,12 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 const int cl = warp * 16 + nt * 8 + c * 2;
-                const float c0 = acc[mt][nt][2 * half] * f0;
-                const float c1 = acc[mt][nt][2 * half + 1] * f1;
+                float c0 = acc[mt][nt][2 * half] * f0;
+                float c1 = acc[mt][nt][2 * half + 1] * f1;
+                if constexpr (FMT == kFp8) {
+                    c0 *= __ldg(row_scale_tile + cl);
+                    c1 *= __ldg(row_scale_tile + cl + 1);
+                }
                 if constexpr (MODE == Mode::Up) {
                     const float v = (c0 / (1.f + expf(-c0))) * c1;
                     g.out[static_cast<std::size_t>(pb + row) * kInter + (n0 + cl) / 2] =
@@ -450,13 +584,13 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
     }
 }
 
-template <Mode MODE, int K, int TM>
+template <Mode MODE, int K, int TM, int FMT>
 void launch_wgemm(const GemmArgs& g, int grid, cudaStream_t stream) {
-    constexpr int SMEM = Cfg<K, TM>::SMEM;
+    constexpr int SMEM = Cfg<K, TM, FMT>::SMEM;
     static const cudaError_t attr = cudaFuncSetAttribute(
-        wgemm_kernel<MODE, K, TM>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
+        wgemm_kernel<MODE, K, TM, FMT>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
     if (attr != cudaSuccess) throw std::runtime_error("moe_prefill: shared memory attribute failed");
-    wgemm_kernel<MODE, K, TM><<<grid, NT, SMEM, stream>>>(g);
+    wgemm_kernel<MODE, K, TM, FMT><<<grid, NT, SMEM, stream>>>(g);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -562,29 +696,43 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
     GemmArgs up_args;
     up_args.codes = experts.w13;
     up_args.scales = experts.w13_scale;
-    up_args.factors0 = experts.w13_gate_factor;
-    up_args.factors1 = experts.w13_up_factor;
+    up_args.factors0 = experts.fp8 ? experts.w13_row_scale : experts.w13_gate_factor;
+    up_args.factors1 = experts.fp8 ? nullptr : experts.w13_up_factor;
     up_args.a = reinterpret_cast<const std::uint16_t*>(x);
     up_args.w = ws;
     up_args.out = reinterpret_cast<std::uint16_t*>(ws.act);
-    if (tm == 32) {
-        launch_wgemm<Mode::Up, kHidden, 32>(up_args, (2 * kInter / TN) * max_tiles, stream);
+    const int up_grid = (2 * kInter / TN) * max_tiles;
+    if (experts.q8) {
+        if (tm == 32) launch_wgemm<Mode::Up, kHidden, 32, kQ8>(up_args, up_grid, stream);
+        else launch_wgemm<Mode::Up, kHidden, 128, kQ8>(up_args, up_grid, stream);
+    } else if (experts.fp8) {
+        if (tm == 32) launch_wgemm<Mode::Up, kHidden, 32, kFp8>(up_args, up_grid, stream);
+        else launch_wgemm<Mode::Up, kHidden, 128, kFp8>(up_args, up_grid, stream);
+    } else if (tm == 32) {
+        launch_wgemm<Mode::Up, kHidden, 32, kNvfp4>(up_args, up_grid, stream);
     } else {
-        launch_wgemm<Mode::Up, kHidden, 128>(up_args, (2 * kInter / TN) * max_tiles, stream);
+        launch_wgemm<Mode::Up, kHidden, 128, kNvfp4>(up_args, up_grid, stream);
     }
 
     GemmArgs dn_args;
     dn_args.codes = experts.w2;
     dn_args.scales = experts.w2_scale;
-    dn_args.factors0 = experts.w2_factor;
-    dn_args.factors1 = experts.w2_factor;
+    dn_args.factors0 = experts.fp8 ? experts.w2_row_scale : experts.w2_factor;
+    dn_args.factors1 = experts.fp8 ? nullptr : experts.w2_factor;
     dn_args.a = reinterpret_cast<const std::uint16_t*>(ws.act);
     dn_args.w = ws;
     dn_args.out = reinterpret_cast<std::uint16_t*>(ws.down);
-    if (tm == 32) {
-        launch_wgemm<Mode::Down, kInter, 32>(dn_args, (kHidden / TN) * max_tiles, stream);
+    const int dn_grid = (kHidden / TN) * max_tiles;
+    if (experts.q8) {
+        if (tm == 32) launch_wgemm<Mode::Down, kInter, 32, kQ8>(dn_args, dn_grid, stream);
+        else launch_wgemm<Mode::Down, kInter, 128, kQ8>(dn_args, dn_grid, stream);
+    } else if (experts.fp8) {
+        if (tm == 32) launch_wgemm<Mode::Down, kInter, 32, kFp8>(dn_args, dn_grid, stream);
+        else launch_wgemm<Mode::Down, kInter, 128, kFp8>(dn_args, dn_grid, stream);
+    } else if (tm == 32) {
+        launch_wgemm<Mode::Down, kInter, 32, kNvfp4>(dn_args, dn_grid, stream);
     } else {
-        launch_wgemm<Mode::Down, kInter, 128>(dn_args, (kHidden / TN) * max_tiles, stream);
+        launch_wgemm<Mode::Down, kInter, 128, kNvfp4>(dn_args, dn_grid, stream);
     }
 
     if (y_shared_ready != nullptr) {
