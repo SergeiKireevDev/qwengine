@@ -263,6 +263,32 @@ private:
     std::unique_ptr<engine::SessionStore> sessions_;
     text::PromptLookup lookup_;
     std::vector<std::int32_t> seq_;
+    // Length of the prompt that started `seq_` (the rest was generated). A new prompt that does
+    // not contain all of it belongs to another conversation (or an edited history).
+    std::int32_t seq_prompt_len_ = 0;
+    // Parked conversations: sequences other than the active one. Each owns its snapshots above
+    // the point where it was left and a host copy of its position-addressed state, so it can be
+    // resumed without prefilling it again.
+    struct ParkedConversation {
+        std::vector<std::int32_t> seq;
+        std::int32_t prompt_len = 0;
+        std::int32_t tokens     = 0; // position-addressed state saved for tokens < this
+        std::vector<engine::SessionStore::Entry> snapshots;
+        std::unique_ptr<PinnedHostBuffer> positions;
+        std::uint64_t last_use = 0;
+    };
+    std::vector<ParkedConversation> parked_;
+    std::uint32_t parked_slots_ = 0;
+    std::uint64_t parked_clock_ = 0;
+    [[nodiscard]] std::size_t parked_pinned_bytes() const noexcept {
+        std::size_t bytes = 0;
+        for (const ParkedConversation& c : parked_) {
+            bytes += c.positions->size();
+            for (const auto& e : c.snapshots) bytes += e.buffer->size();
+        }
+        return bytes;
+    }
+    void park_current(std::int32_t keep_position);
     RuntimeStats local_;
 };
 
@@ -389,6 +415,7 @@ void Engine::Impl::start_runtime() {
     controller_ = std::make_unique<engine::SpeculationController>(
         to_mode(options.speculative.backend), max_mtp, max_look);
     sessions_ = std::make_unique<engine::SessionStore>(options.snapshots);
+    parked_slots_ = options.conversations;
 
     const auto& ws = rt_->weights().stats();
     std::lock_guard lock(mu);
@@ -481,7 +508,54 @@ void Engine::Impl::publish_stats() {
     stats.waiting_requests      = waiting;
     stats.active_request        = is_active;
     memory.snapshot_occupied    = sessions_->occupied();
-    memory.host_pinned_bytes    = rt_->host_pinned_bytes() + sessions_->pinned_bytes();
+    memory.host_pinned_bytes    = rt_->host_pinned_bytes() + sessions_->pinned_bytes() + parked_pinned_bytes();
+}
+
+void Engine::Impl::park_current(std::int32_t keep_position) {
+    // Snapshots above `keep_position` go with the parked conversation; those at or below stay
+    // with the active sequence, which keeps that prefix.
+    auto snapshots = sessions_->extract_above(keep_position);
+    if (snapshots.empty()) return;
+    std::int32_t top = 0;
+    for (const auto& e : snapshots) top = std::max(top, e.position);
+    const auto t_park = Clock::now();
+    ParkedConversation pc;
+    try {
+        pc.positions = std::make_unique<PinnedHostBuffer>(rt_->position_bytes(top));
+    } catch (const std::exception& error) {
+        spdlog::warn("parking buffer allocation failed: {}", error.what());
+        sessions_->recycle(std::move(snapshots));
+        return;
+    }
+    rt_->save_positions(pc.positions->data(), top);
+    pc.seq        = seq_;
+    pc.prompt_len = std::min(seq_prompt_len_, static_cast<std::int32_t>(seq_.size()));
+    pc.tokens     = top;
+    pc.snapshots  = std::move(snapshots);
+    pc.last_use   = ++parked_clock_;
+    // A parked conversation this one extends is an older copy of it.
+    for (auto it = parked_.begin(); it != parked_.end();) {
+        if (it->seq.size() <= pc.seq.size() &&
+            std::equal(it->seq.begin(), it->seq.end(), pc.seq.begin())) {
+            sessions_->recycle(std::move(it->snapshots));
+            it = parked_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    while (parked_.size() >= parked_slots_) {
+        auto oldest = std::min_element(parked_.begin(), parked_.end(),
+                                       [](const ParkedConversation& a, const ParkedConversation& b) {
+                                           return a.last_use < b.last_use;
+                                       });
+        sessions_->recycle(std::move(oldest->snapshots));
+        parked_.erase(oldest);
+    }
+    const std::size_t bytes = pc.positions->size();
+    parked_.push_back(std::move(pc));
+    spdlog::info("parked conversation of {} tokens ({:.0f} MiB) in {:.0f} ms ({} parked)", top,
+                 double(bytes) / double(1 << 20), seconds_between(t_park, Clock::now()) * 1e3,
+                 parked_.size());
 }
 
 void Engine::Impl::process(RequestState& rq) {
@@ -541,7 +615,73 @@ void Engine::Impl::process(RequestState& rq) {
     try {
         if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
             const std::size_t lcp = engine::common_prefix(seq_, prompt);
-            reused                = sessions_->restore_best(*rt_, lcp, prompt.size());
+            const std::int32_t from_active = sessions_->best_position(lcp, prompt.size());
+
+            // Best parked conversation: the one whose snapshots allow the longest reuse.
+            std::size_t best = parked_.size(), best_lcp = 0;
+            std::int32_t from_parked = 0;
+            for (std::size_t i = 0; i < parked_.size(); ++i) {
+                const std::size_t l = engine::common_prefix(parked_[i].seq, prompt);
+                std::vector<std::int32_t> positions;
+                for (const auto& e : parked_[i].snapshots) positions.push_back(e.position);
+                const auto index = engine::select_snapshot(positions, l, prompt.size());
+                if (index && positions[*index] > from_parked) {
+                    from_parked = positions[*index];
+                    best        = i;
+                    best_lcp    = l;
+                }
+            }
+            bool resume_parked = from_parked > from_active;
+
+            // The active sequence is about to be abandoned or cut below the end of its own
+            // prompt: this request is another conversation, keep the active one for later.
+            if (parked_slots_ > 0 && !seq_.empty() &&
+                (resume_parked || lcp < std::size_t(seq_prompt_len_))) {
+                std::vector<std::int32_t> resumed;
+                if (resume_parked) {
+                    parked_[best].last_use = ++parked_clock_; // not the one to evict
+                    resumed                = parked_[best].seq;
+                }
+                park_current(resume_parked ? 0 : from_active);
+                if (resume_parked) {
+                    // Parking reorders (and with one slot evicts) parked conversations.
+                    best = parked_.size();
+                    for (std::size_t i = 0; i < parked_.size(); ++i) {
+                        if (parked_[i].seq == resumed) best = i;
+                    }
+                    resume_parked = best != parked_.size();
+                }
+            }
+
+            if (resume_parked) {
+                const auto t_resume    = Clock::now();
+                ParkedConversation& pc = parked_[best];
+                rt_->load_positions(pc.positions->data(), pc.tokens, from_parked);
+                if (best_lcp >= std::size_t(pc.prompt_len)) {
+                    // Continuation: the conversation becomes the active sequence.
+                    sessions_->adopt(std::move(pc.snapshots));
+                    parked_.erase(parked_.begin() + std::ptrdiff_t(best));
+                    reused = sessions_->restore_best(*rt_, best_lcp, prompt.size());
+                    if (reused != from_parked) {
+                        // A snapshot the choice relied on did not fit the store: start over.
+                        reused = 0;
+                    }
+                } else {
+                    // Branch off a shared prefix: the parked conversation stays as it is.
+                    const auto entry = std::find_if(
+                        pc.snapshots.begin(), pc.snapshots.end(),
+                        [&](const auto& e) { return e.position == from_parked; });
+                    sessions_->clear();
+                    rt_->restore_from(entry->buffer->data(), entry->position, entry->history);
+                    pc.last_use = ++parked_clock_;
+                    reused      = from_parked;
+                }
+                spdlog::info("resumed parked conversation at {} tokens in {:.0f} ms ({} parked)",
+                             reused, seconds_between(t_resume, Clock::now()) * 1e3,
+                             parked_.size());
+            } else {
+                reused = sessions_->restore_best(*rt_, lcp, prompt.size());
+            }
         }
         if (reused == 0) {
             rt_->reset_sequence();
@@ -559,6 +699,7 @@ void Engine::Impl::process(RequestState& rq) {
         throw;
     }
     seq_.assign(prompt.begin(), prompt.end());
+    seq_prompt_len_ = static_cast<std::int32_t>(prompt.size());
     result.reused_prompt_tokens = static_cast<std::uint32_t>(reused);
     ++local_.requests;
     local_.reused_prompt_tokens += static_cast<std::uint64_t>(reused);
@@ -642,6 +783,7 @@ void Engine::Impl::process(RequestState& rq) {
                          &hooks);
         } catch (const PrefillCancelled& cancelled) {
             seq_.resize(std::size_t(cancelled.position) + 1);
+            seq_prompt_len_ = std::min(seq_prompt_len_, cancelled.position);
             sessions_->drop_above(cancelled.position);
             local_.computed_prefill_tokens += std::uint64_t(cancelled.position - reused);
             result.finish_reason           = FinishReason::Cancelled;

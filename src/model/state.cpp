@@ -209,4 +209,14 @@ std::vector<ModelState::Region> ModelState::snapshot_regions() const {
   return r;
 }
 
+std::vector<ModelState::Region> ModelState::position_prefix_regions(int32_t tokens) const {
+  std::vector<Region> out;
+  if (tokens <= 0) return out;
+  const std::size_t paged = (std::size_t(std::min(tokens, capacity_)) + 63) / 64 * 64;
+  for (const PositionRegion& r : position_regions(options_)) {
+    out.push_back({base_ + r.offset, std::min(r.bytes, paged * r.bytes_per_token)});
+  }
+  return out;
+}
+
 }  // namespace qwengine::model

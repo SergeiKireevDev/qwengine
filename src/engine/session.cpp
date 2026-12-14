@@ -92,6 +92,53 @@ void SessionStore::drop_above(std::int32_t position) {
     }
 }
 
+std::int32_t SessionStore::best_position(std::size_t lcp, std::size_t prompt_len) const {
+    std::vector<std::int32_t> positions;
+    positions.reserve(entries_.size());
+    for (const Entry& e : entries_) positions.push_back(e.position);
+    const auto index = select_snapshot(positions, lcp, prompt_len);
+    return index ? positions[*index] : 0;
+}
+
+std::vector<SessionStore::Entry> SessionStore::extract_above(std::int32_t position) {
+    std::vector<Entry> out;
+    for (auto it = entries_.begin(); it != entries_.end();) {
+        if (it->position > position) {
+            out.push_back(std::move(*it));
+            it = entries_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return out;
+}
+
+void SessionStore::recycle(std::vector<Entry>&& entries) {
+    for (Entry& e : entries) {
+        if (e.buffer) free_.push_back(std::move(e.buffer));
+    }
+    entries.clear();
+}
+
+void SessionStore::adopt(std::vector<Entry>&& entries) {
+    clear();
+    // Most recently used first: those are kept when there are more than `slots`.
+    std::sort(entries.begin(), entries.end(),
+              [](const Entry& a, const Entry& b) { return a.last_use > b.last_use; });
+    if (entries.size() > slots_) {
+        std::vector<Entry> extra;
+        for (std::size_t i = slots_; i < entries.size(); ++i) extra.push_back(std::move(entries[i]));
+        entries.resize(slots_);
+        recycle(std::move(extra));
+    }
+    std::reverse(entries.begin(), entries.end()); // oldest first: recency order is preserved
+    for (Entry& e : entries) {
+        e.last_use = ++clock_;
+        entries_.push_back(std::move(e));
+    }
+    entries.clear();
+}
+
 std::optional<std::int32_t> SessionStore::newest_position() const noexcept {
     std::optional<std::int32_t> best;
     for (const Entry& e : entries_) {
